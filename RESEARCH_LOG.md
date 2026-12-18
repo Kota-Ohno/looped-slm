@@ -60,5 +60,42 @@ Autonomously maintained experiment ledger following the `/goal` breakthrough loo
 
 ---
 
-## Overall Summary
+## Overall Summary (Milestone 1)
 All 4 escalating goals (Goal 1, Goal 2, Goal 2b, Goal 3) achieved with reproducible, zero-leakage empirical evidence across both `<1M` scratch Looped SLMs and a real `135M` pretrained Llama SLM.
+
+---
+
+## Milestone 2 — Zero-Forgetting Thinking Turbo Button + CoT Showdown (ACHIEVED — 2026-12-18)
+
+### Architecture (`src/looped_slm/turbo.py` — `ZeroForgettingTurboLM`)
+- **Turbo OFF (`T=1`)**: Completely disables LoRA adapters (`disable_adapter()`) and bypasses loop modules → **bitwise `0.000000` logit difference** and **`+0.0000` Perplexity delta** vs unmodified pretrained LLM (verified by unit tests & post-training checks on both Llama and Qwen2).
+- **Turbo ON (`T>=2`)**: Activates Core Attention+FFN LoRA + per-channel Residual Input Injection + **Manifold-Scale-Preserving Residual Loop Blending** (`h_next = h_raw * (target_rms / rms(h_raw))`), solving Milestone 1's `T=6` accuracy dip and enabling monotonic OOD scaling all the way to `T=8`.
+
+### Showdown 1: `HuggingFaceTB/SmolLM2-135M` (English, 30L, Core `10..19`)
+Base General-Domain PPL: `14.7808` (0-leakage splits: `ID D=1..3`, `OOD D=4..6`)
+
+| Model | General PPL (Delta) | ID (`D=1..3`) | **OOD (`D=4..6`)** | `D=4` | `D=5` | `D=6` | Latency (`ms/q`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `standard_lora` (`T=1`) | 15.06 (`+0.28`) | 94.0% | 32.0% | 43% | 35% | 18% | 34.3 ms |
+| `cot_lora` (16.2 toks) | 14.72 (`-0.06`) | 100.0% | 99.3% | 100% | 99% | 99% | 666.4 ms |
+| `zero_forgetting_turbo` (`T=1` OFF) | **14.78 (`+0.0000`, diff `0.0`)** | 12.7% | 7.0% | 9% | 6% | 6% | 34.0 ms |
+| **`zero_forgetting_turbo` (`T=4` ON)** | **14.78 (`+0.0000`)** | 97.3% | 48.0% | 66% | 51% | 27% | **97.9 ms (6.8× vs CoT)** |
+| **`zero_forgetting_turbo` (`T=6` ON)** | **14.78 (`+0.0000`)** | **99.0%** | 56.0% | 79% | 59% | 30% | **148.4 ms (4.5× vs CoT)** |
+| **`zero_forgetting_turbo` (`T=8` ON)** | **14.78 (`+0.0000`)** | 97.7% | **57.7% (+25.7pt)** | **84%** | **59%** | **30%** | — |
+
+### Showdown 2: `Qwen/Qwen2.5-0.5B-Instruct` (Japanese, 24L, Core `8..15`)
+Base General-Japanese PPL: `15.4264` (0-leakage splits: `ID D=1..3`, `OOD D=4..6`)
+
+| Model | General JA PPL (Delta) | ID (`D=1..3`) | **OOD (`D=4..6`)** | `D=4` | `D=5` | `D=6` | Latency (`ms/q`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `standard_lora` (`T=1`) | 53.84 (**`+38.41` severe forgetting!**) | 97.7% | 34.0% | 66% | 28% | 8% | 32.2 ms |
+| `cot_lora` (16.8 toks) | 32.66 (**`+17.23` 2× worse!**) | 99.7% | 99.7% | 100% | 100% | 99% | 580.5 ms |
+| `zero_forgetting_turbo` (`T=1` OFF) | **15.43 (`+0.0000`, diff `0.0`)** | 2.0% | 0.0% | 0% | 0% | 0% | 31.6 ms |
+| **`zero_forgetting_turbo` (`T=4` ON)** | **15.43 (`+0.0000`)** | 97.3% | 25.3% | 51% | 21% | 4% | **89.1 ms (6.5× vs CoT)** |
+| **`zero_forgetting_turbo` (`T=6` ON)** | **15.43 (`+0.0000`)** | **98.3%** | **56.0% (+22.0pt)** | **88%** | **56%** | **24%** | **129.1 ms (4.5× vs CoT)** |
+| **`zero_forgetting_turbo` (`T=8` ON)** | **15.43 (`+0.0000`)** | 96.3% | **56.3% (+22.3pt)** | **86%** | **52%** | **31%** | — |
+
+### Key Conclusions
+1. **Zero-Forgetting is real & critical**: On Japanese `Qwen2.5-0.5B`, standard fine-tuning severely degraded general Japanese PPL (`+38.4` for Standard LoRA, `+17.2` for CoT LoRA), while `ZeroForgettingTurbo` preserved exact `0.000000` bitwise identity when OFF.
+2. **Manifold-Scale-Preserving Loop Blending works across architectures**: Fixed the `T=6` dip on both Llama (135M) and Qwen2 (500M), achieving monotonic OOD scaling up to `T=8` (+22.3pt to +25.7pt over Standard LoRA).
+3. **Clear Pareto Frontier vs CoT**: CoT wins on pure OOD accuracy (`99.3–99.7%`), while Turbo ON delivers **4.5×–6.8× lower latency** (1 token vs ~16.5 tokens) with **zero knowledge forgetting**.

@@ -1,0 +1,196 @@
+"""Zero-Forgetting Thinking Turbo Button for Pretrained Causal LLMs (Llama / Qwen2).
+
+Key Architectural Guarantee:
+- When `num_loops == 1` (Turbo OFF):
+    All LoRA adapters and loop modules are completely bypassed (`disable_adapter()`),
+    and the unmodified pretrained model runs verbatim -> **0.000000% knowledge destruction**
+    (bitwise identical logits and exact 0.0000 Perplexity delta on general text!).
+- When `num_loops >= 2` (Turbo ON):
+    Pass 0 (`t == 0`) runs the frozen pretrained Prelude + Core to produce the
+    unmodified manifold state `h_0` and its natural RMS scale `target_rms`.
+    Passes `t = 1 .. T-1` activate Core LoRA adapters + Residual Input Injection +
+    **Manifold-Scale-Preserving Residual Loop Blending**:
+        h_in   = h + tanh(alpha) * proj([RMSNorm(h), RMSNorm(e)])
+        h_core = Core_LoRA(h_in)
+        h_raw  = h + tanh(beta) * (h_core - h)
+        h_next = h_raw * (target_rms / rms(h_raw))   # preserves pretrained scale, prevents norm drift!
+"""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from typing import Optional
+
+import torch
+import torch.nn as nn
+
+
+class TurboLoopAdapter(nn.Module):
+    """Residual Input Injection + Manifold-Scale-Preserving Loop Blending."""
+
+    def __init__(self, hidden_size: int, init_beta: float = 0.15, preserve_manifold_norm: bool = True):
+        super().__init__()
+        self.preserve_manifold_norm = preserve_manifold_norm
+        self.norm_h = nn.RMSNorm(hidden_size)
+        self.norm_e = nn.RMSNorm(hidden_size)
+        self.proj = nn.Linear(2 * hidden_size, hidden_size, bias=False)
+        self.alpha = nn.Parameter(torch.zeros(hidden_size))
+        self.beta = nn.Parameter(torch.full((hidden_size,), init_beta))
+        nn.init.normal_(self.proj.weight, mean=0.0, std=0.01)
+
+    def inject(self, h: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        delta = self.proj(torch.cat([self.norm_h(h), self.norm_e(e)], dim=-1))
+        return h + torch.tanh(self.alpha) * delta
+
+    def blend(self, h_prev: torch.Tensor, h_core: torch.Tensor, target_rms: torch.Tensor) -> torch.Tensor:
+        h_raw = h_prev + torch.tanh(self.beta) * (h_core - h_prev)
+        if not self.preserve_manifold_norm:
+            return h_raw
+        cur_rms = h_raw.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+        scale = (target_rms / cur_rms).to(h_raw.dtype)
+        return h_raw * scale
+
+
+class ZeroForgettingTurboLM(nn.Module):
+    """Wraps a PEFT-adapted Llama or Qwen2 CausalLM with a Zero-Forgetting Turbo Button."""
+
+    def __init__(
+        self,
+        peft_model: nn.Module,
+        core_start: int,
+        core_end: int,
+        preserve_manifold_norm: bool = True,
+        init_beta: float = 0.15,
+    ):
+        super().__init__()
+        self.peft_model = peft_model
+        self.has_peft = hasattr(peft_model, "disable_adapter")
+        inner = peft_model.base_model.model if self.has_peft else peft_model
+        self.backbone = inner.model
+        self.lm_head = inner.lm_head
+        self.core_start = core_start
+        self.core_end = core_end
+        self.n_layers = len(self.backbone.layers)
+        assert 0 <= core_start < core_end <= self.n_layers
+
+        hidden_size = inner.config.hidden_size
+        self.turbo_adapter = TurboLoopAdapter(
+            hidden_size, init_beta=init_beta, preserve_manifold_norm=preserve_manifold_norm
+        )
+
+    def _run_layers(
+        self,
+        hidden_states: torch.Tensor,
+        start: int,
+        end: int,
+        causal_mask: Optional[torch.Tensor],
+        position_ids: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        for idx in range(start, end):
+            layer_out = self.backbone.layers[idx](
+                hidden_states,
+                attention_mask=causal_mask,
+                position_ids=position_ids,
+                position_embeddings=position_embeddings,
+            )
+            hidden_states = layer_out[0] if isinstance(layer_out, tuple) else layer_out
+        return hidden_states
+
+    def _build_4d_causal_mask(
+        self, attention_mask: Optional[torch.Tensor], seq_len: int, bsz: int, dtype: torch.dtype, device: torch.device
+    ) -> Optional[torch.Tensor]:
+        if attention_mask is None:
+            return None
+        # If no padding tokens exist anywhere in batch, return None so SDPA uses native fast causal path
+        if bool((attention_mask == 1).all().item()):
+            return None
+        min_val = torch.finfo(dtype).min
+        tri = torch.triu(torch.full((seq_len, seq_len), min_val, dtype=dtype, device=device), diagonal=1)
+        causal_mask = tri.unsqueeze(0).unsqueeze(0).expand(bsz, 1, seq_len, seq_len).clone()
+        pad_mask = (attention_mask == 0).unsqueeze(1).unsqueeze(2)
+        return causal_mask.masked_fill(pad_mask, min_val)
+
+    def _readout(self, h: torch.Tensor) -> torch.Tensor:
+        return self.lm_head(self.backbone.norm(h))
+
+    def _adapter_off(self):
+        return self.peft_model.disable_adapter() if self.has_peft else nullcontext()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        num_loops: int = 1,
+        return_all_steps: bool = False,
+        return_diagnostics: bool = False,
+    ) -> dict[str, torch.Tensor | list[torch.Tensor] | list[float]]:
+        assert num_loops >= 1
+        # Turbo OFF (num_loops == 1): delegate directly to unmodified base model!
+        if num_loops == 1 and not return_all_steps and not return_diagnostics:
+            with self._adapter_off():
+                out = self.peft_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+            return {"logits": out.logits}
+
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
+
+        # Pass 0 (t == 0): ALWAYS run with adapters disabled -> exact base manifold & scale!
+        with self._adapter_off():
+            inputs_embeds = self.backbone.embed_tokens(input_ids)
+            position_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(bsz, -1)
+            position_embeddings = self.backbone.rotary_emb(inputs_embeds, position_ids)
+            causal_mask = self._build_4d_causal_mask(attention_mask, seq_len, bsz, inputs_embeds.dtype, device)
+
+            e = self._run_layers(inputs_embeds, 0, self.core_start, causal_mask, position_ids, position_embeddings)
+            h = self._run_layers(e, self.core_start, self.core_end, causal_mask, position_ids, position_embeddings)
+
+            # Anchor the natural pretrained RMS norm of each token position at layer core_end
+            target_rms = h.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6).detach()
+
+            all_logits: list[torch.Tensor] = []
+            step_deltas: list[float] = []
+            if return_all_steps or num_loops == 1:
+                h_coda0 = self._run_layers(h, self.core_end, self.n_layers, causal_mask, position_ids, position_embeddings)
+                logits0 = self._readout(h_coda0)
+                if return_all_steps:
+                    all_logits.append(logits0)
+                if num_loops == 1:
+                    res: dict = {"logits": logits0}
+                    if return_all_steps:
+                        res["all_logits"] = all_logits
+                    if return_diagnostics:
+                        res["step_deltas"] = [0.0]
+                    return res
+
+        # Passes t = 1 .. num_loops - 1 (Turbo ON): Core LoRA + Input Injection + Manifold-Scale Blending!
+        for _ in range(1, num_loops):
+            h_prev = h
+            h_in = self.turbo_adapter.inject(h, e)
+            h_core = self._run_layers(h_in, self.core_start, self.core_end, causal_mask, position_ids, position_embeddings)
+            h = self.turbo_adapter.blend(h_prev, h_core, target_rms)
+
+            if return_diagnostics:
+                with torch.no_grad():
+                    diff = (h - h_prev).float().norm(dim=-1)
+                    denom = h_prev.float().norm(dim=-1).clamp_min(1e-6)
+                    step_deltas.append(float((diff / denom).mean().item()))
+
+            if return_all_steps:
+                with self._adapter_off():
+                    h_coda = self._run_layers(h, self.core_end, self.n_layers, causal_mask, position_ids, position_embeddings)
+                    all_logits.append(self._readout(h_coda))
+
+        if return_all_steps:
+            logits = all_logits[-1]
+        else:
+            with self._adapter_off():
+                h_coda = self._run_layers(h, self.core_end, self.n_layers, causal_mask, position_ids, position_embeddings)
+                logits = self._readout(h_coda)
+
+        out_dict: dict = {"logits": logits}
+        if return_all_steps:
+            out_dict["all_logits"] = all_logits
+        if return_diagnostics:
+            out_dict["step_deltas"] = step_deltas
+        return out_dict
