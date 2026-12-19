@@ -99,3 +99,24 @@ Base General-Japanese PPL: `15.4264` (0-leakage splits: `ID D=1..3`, `OOD D=4..6
 1. **Zero-Forgetting is real & critical**: On Japanese `Qwen2.5-0.5B`, standard fine-tuning severely degraded general Japanese PPL (`+38.4` for Standard LoRA, `+17.2` for CoT LoRA), while `ZeroForgettingTurbo` preserved exact `0.000000` bitwise identity when OFF.
 2. **Manifold-Scale-Preserving Loop Blending works across architectures**: Fixed the `T=6` dip on both Llama (135M) and Qwen2 (500M), achieving monotonic OOD scaling up to `T=8` (+22.3pt to +25.7pt over Standard LoRA).
 3. **Clear Pareto Frontier vs CoT**: CoT wins on pure OOD accuracy (`99.3–99.7%`), while Turbo ON delivers **4.5×–6.8× lower latency** (1 token vs ~16.5 tokens) with **zero knowledge forgetting**.
+
+---
+
+## Milestone 3 — Auto-Turbo (Self-Routing Zero-Forgetting Thinking Turbo) on Japanese `Qwen2.5-0.5B-Instruct` (ACHIEVED — 2026-12-19)
+
+### Architecture (`src/looped_slm/auto_turbo.py` — `AutoTurboLM`)
+- **Pass-0 Entry Router (`TurboEntryRouter`, 58,369 params = 0.01% of model)**: Reads the frozen unmodified Pass-0 hidden state `h_0` (zero extra forward pass) and decides Turbo OFF (`T=1`, bitwise `0.000000` identical to base) vs Turbo ON.
+- Trained with **Hard Negatives** (ordinary Japanese questions intentionally containing `規則`, `大阪`, `京都`, `出発`, `最終地点`, `つながる`, etc.) to prevent keyword cheating.
+
+### Results (`runs/m3_auto_turbo_qwen05b_ja/seed_42/summary.json`)
+| Split (All Strictly Unseen) | N | Turbo Activated | Auto-Turbo Acc | Fixed T=6 Acc | Mean Loops `T` (by depth) | Mean Latency |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| General JA (Normal) | 12 | **0/12 (0.0% FP)** | — | — | **1.00** | **40.6 ms** |
+| General JA (**Hard Negatives**) | 12 | **0/12 (0.0% FP)** | — | — | **1.00** | **41.7 ms** |
+| General JA Perplexity | 8 | **0/8 (0.0% FP)** | PPL **15.4264** (`+0.0000`) | — | **1.00** | — |
+| Reasoning ID (`D=1..3`) | 150 | **100.0% recall** | **98.7%** | 99.3% | **4.01** (`D1:3.0, D2:4.1, D3:5.0`) | 131.8 ms |
+| Reasoning OOD (`D=4..6`) | 150 | **100.0% recall** | 41.3% | **52.0%** | **5.35** (`D4:5.1, D5:5.4, D6:5.6`) | 170.3 ms |
+| **Unseen Paraphrase** (`条件：...終点は`) | 30 | **100.0% recall** | 73.3% | **90.0%** | **3.70** (`D1:3.0, D2:3.7, D3:4.4`) | 135.1 ms |
+
+- **Mixed 50/50 Workload Latency**: Auto-Turbo **`96.1 ms/q`** vs Fixed `T=6` **`115.8 ms/q`** (1.20× speedup, **~6× faster than CoT's 580.5 ms/q**).
+- **Key Engineering Insight**: Running the full 8-layer Coda on every loop step to check softmax confidence added ~40–50ms of Coda overhead on Turbo-ON queries; replacing per-step Coda readout with a lightweight `h_t`-only halting probe (running Coda only once at exit) is the clear next optimization.
