@@ -59,6 +59,48 @@ h_next = h_raw * (target_rms / cur_rms).to(h_raw.dtype)
 
 スクラッチ版のように「強制的に 1.0 へ潰す」のではなく、**「元モデル本来のスケール（例：5〜15）を保ったままドリフトだけを防ぐ」**のがポイントです。
 
+### 実装の全体像（`ZeroForgettingTurboLM` の核心部分）
+
+実際の [src/looped_slm/turbo.py](https://github.com/Kota-Ohno/looped-slm/blob/main/src/looped_slm/turbo.py) は、Llama 系（`SmolLM2`）にも Qwen2 系（`Qwen2.5`）にもそのまま使えるシンプルなラッパーです。核心は `forward` の 2 段構造にあります：
+
+```python
+# 1. ターボOFF (num_loops == 1): LoRAを完全に無効化して元モデルそのまま実行
+if num_loops == 1 and not return_all_steps:
+    with self.peft_model.disable_adapter():
+        return {"logits": self.peft_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits}
+
+# 2. Pass 0 (t == 0): 常にLoRA無効で元モデルの自然な表現 h_0 と基準スケール target_rms を取得
+with self.peft_model.disable_adapter():
+    e = self._run_layers(inputs_embeds, 0, self.core_start, ...)          # Prelude（入口）
+    h = self._run_layers(e, self.core_start, self.core_end, ...)          # Core 1周目（元重み100%）
+    target_rms = h.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6).detach()
+
+# 3. Pass 1..T-1 (ターボON): ここだけ Core の LoRA + 入力再注入 + 元スケール保存ブレンディングが発動
+for _ in range(1, num_loops):
+    h_prev = h
+    h_in = self.turbo_adapter.inject(h, e)
+    h_core = self._run_layers(h_in, self.core_start, self.core_end, ...)  # LoRA有効
+    h = self.turbo_adapter.blend(h_prev, h_core, target_rms)
+
+# 4. Coda（出口層）は常に元重みのまま読み出す
+with self.peft_model.disable_adapter():
+    h_coda = self._run_layers(h, self.core_end, self.n_layers, ...)
+    logits = self.lm_head(self.backbone.norm(h_coda))
+```
+
+本当に「知識破壊ゼロ」なのかは、[tests/test_turbo.py](https://github.com/Kota-Ohno/looped-slm/blob/main/tests/test_turbo.py) で**わざと全 LoRA 重みとゲートを `0.5` で破壊的に書き換えたあとでも `T=1` の最大差分が `0.0` になること**を単体テストで検証しています：
+
+```python
+# 全学習可能パラメータ（LoRA・ゲート）をわざと 0.5 で埋める
+with torch.no_grad():
+    for _, p in turbo.named_parameters():
+        if p.requires_grad:
+            p.fill_(0.5)
+
+t1_logits = turbo(x, attention_mask=am, num_loops=1)["logits"]
+assert (ref_logits - t1_logits).abs().max().item() == 0.0  # ビット単位で完全一致！
+```
+
 ---
 
 ## 実験結果①：日本語 `Qwen2.5-0.5B-Instruct` での 3 巴対決
