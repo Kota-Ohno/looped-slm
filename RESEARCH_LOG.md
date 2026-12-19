@@ -205,4 +205,34 @@ Per-depth accuracy highlights:
 
 *(Mixed 50/50: 24 unseen General JA 1st-token + 12 OOD + 12 EXT. `always_nc` row uses always-on uncached `turbo_warp2` on General JA.)*
 
+---
+
+## Milestone 6 — Beyond Pointer Chasing: Japanese Stateful Arithmetic & Multi-Task Auto-Warp (ACHIEVED — 2026-12-19)
+
+### 3-Act Scientific Arc: Discovering the Markovian & Computational-Density Laws
+Tested on bounded (`0..9`) Japanese sequential arithmetic (`ID: D=2..5`, `OOD: D=6..9`, `EXT: D=10..13`, 0-leakage SHA-256 splits, `N=120` each, `Qwen/Qwen2.5-0.5B-Instruct`, `max_steps=800`, Fast Merged-Core KV-cache):
+
+| Act / Model | Prompt / Stride | Gen JA PPL (Δ) | `T=1` diff | ID (`D=2..5`) | **OOD (`D=6..9`)** | **EXT (`D=10..13`)** | Toks (OOD/EXT) | Lat `ms/q` (OOD/EXT) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **v1 (`次に…`)** `full_cot_lora` | non-Markovian | 16.36 (`+0.93`) | — | 100.0% | 15.0% | 7.5% | 16.0 / 16.1 | 426.8 / 423.9 |
+| **v1 (`次に…`)** `standard_warp2` | non-Markovian, `K=2` | 16.94 (`+1.51`) | — | 97.5% | 14.2% | 13.3% | 4.0 / 3.5 | 113.1 / 95.1 |
+| **v1 (`次に…`)** `turbo_warp2` | non-Markovian, `K=2, T=3` | **15.43 (`+0.0000`)** | **`0.000000`** | 99.2% | 10.8% | 13.3% | 3.6 / 3.8 | 144.8 / 132.9 |
+| **v2 (Markov)** `full_cot_lora` | `(node, val)` graph | 18.18 (`+2.76`) | — | **100.0%** | **97.5%** | **86.7%** | 29.5 / 41.4 | 836.7 / 1212.6 |
+| **v2 (Markov)** `standard_warp2` | `(node, val)`, `K=2, T=1` | 25.02 (`+9.59`) | — | 67.5% | 28.3% *(node 93.3%)* | 22.5% *(node 86.7%)* | 9.0 / 13.1 | 252.2 / 374.2 |
+| **v2 (Markov)** `turbo_warp2` | `(node, val)`, `K=2, T=3` | **15.43 (`+0.0000`)** | **`0.000000`** | 62.5% | 22.5% *(node 73.3%)* | 9.2% *(node 60.0%)* | 8.9 / 12.0 | 433.3 / 507.0 |
+| **v3 (Markov)** **`arith_turbo_warp1`** | **`(node, val)`, `K=1, T=2`** | **`15.43 (+0.0000)`** | **`0.000000`** | **98.3%** | **`88.3%`** (**+65.8pt**) | **`82.5%`** (**+73.3pt**) | **15.9 / 23.5** | **`271.4 / 412.6`** (**3.08× / 2.94×**) |
+
+Per-depth `v3 arith_turbo_warp1`: `OOD {6:0.967, 7:0.933, 8:0.933, 9:0.700}` | `EXT {10:0.900, 11:0.800, 12:0.867, 13:0.733}`.
+
+### Diagnostic Breakthroughs
+1. **Act 1 → Act 2 (The Markovian Law)**: Value-only unindexed lists (`次に...`) forced ALL 3 models (including `full_cot_lora`, emitting exactly `16.0` tokens = `D=5` even on `D=13`) to learn an output-count EOS shortcut. Converting the task into a Markovian computation graph (`計算規則：uの次はvでdを足す/引く`) cured `full_cot_lora` immediately (`OOD 15.0% -> 97.5%`, `EXT 7.5% -> 86.7%`).
+2. **Act 2 → Act 3 (The Computational-Density / Stride Law)**: Diagnostic node-vs-value scoring (`n=15` traces) proved `K=2` Warp models navigated the graph cleanly (`standard_warp2`: `final_NODE_acc = 100.0% ID / 93.3% OOD / 86.7% EXT` vs `final_VAL_acc = 80.0% / 46.7% / 33.3%`; `turbo_warp2`: `100.0% / 73.3% / 60.0%` vs `66.7% / 6.7% / 6.7%`), stalling specifically on fusing **6 composed ops** (2× {edge lookup, delta lookup, ±arithmetic}) into 1 jump (`final loss = 0.1229`). Switching to **`K=1, T=2` (`arith_turbo_warp1`)** dropped training loss **246×** (`0.1229 -> 0.0005`), lifted accuracy to **`98.3% ID / 88.3% OOD / 82.5% EXT`**, compressed tokens **1.8×** vs CoT, and ran **3.08× faster on OOD / 2.94× on EXT** with **`+0.0000` PPL**!
+
+### Part B — Unified Multi-Task Zero-Forgetting Auto-Warp (`summary_v2_stateful_arith.json`)
+ONE adapter (`turbo_warp2`, `1200` steps) + ONE `58,369`-param Pass-0 Entry Router serving **3 workloads simultaneously**:
+- **General JA (40 unseen prompts)**: **`0/40` FP** (`normal 0/12`, `ptr_hard 0/12`, `route_hard 0/6`, `arith_hard 0/10`), PPL **`15.4264 (+0.0000, 0/8 FP)`**, `T=1` diff **`0.000000`**.
+- **Pointer Chasing (`recall 100%`)**: ID **`99.17%`** (up from `96.67%`!), OOD **`98.33%`** (up from `95.83%`, beating single-task `full_cot_lora` `97.5%`!), EXT **`95.83%` @ `143.98 ms`**.
+- **Stateful Arithmetic (`K=2, recall 100%`)**: ID `38.3%`, OOD `25.8%`, EXT `13.3%` *(limited by the same `K=2` 6-op fusion wall identified in Part A)*.
+
+
 
