@@ -19,10 +19,12 @@ Key Architectural Guarantee:
 from __future__ import annotations
 
 from contextlib import nullcontext
+import copy
 from typing import Optional
 
 import torch
 import torch.nn as nn
+from transformers.cache_utils import DynamicCache
 
 
 class TurboLoopAdapter(nn.Module):
@@ -77,6 +79,90 @@ class ZeroForgettingTurboLM(nn.Module):
         self.turbo_adapter = TurboLoopAdapter(
             hidden_size, init_beta=init_beta, preserve_manifold_norm=preserve_manifold_norm
         )
+        # Optional zero-overhead inference cache (populated by enable_fast_inference())
+        self._fast_base_core: Optional[nn.ModuleList] = None
+        self._fast_turbo_core: Optional[nn.ModuleList] = None
+        self._fast_turbo_adapter: Optional[TurboLoopAdapter] = None
+
+    @staticmethod
+    def _strip_peft_linears(module: nn.Module, merge: bool) -> nn.Module:
+        """Replace PEFT LoRA wrappers with plain nn.Linear (either unmodified or merged)."""
+        for child_name, child in list(module.named_children()):
+            if hasattr(child, "base_layer") and hasattr(child, "lora_A"):
+                base_lin = child.base_layer
+                if merge:
+                    new_lin = copy.deepcopy(base_lin)
+                    adapter_names = getattr(child, "active_adapters", ["default"])
+                    adapter_name = adapter_names[0] if isinstance(adapter_names, list) else adapter_names
+                    if adapter_name in child.lora_A and adapter_name in child.lora_B:
+                        scaling = float(child.scaling[adapter_name])
+                        A = child.lora_A[adapter_name].weight
+                        B = child.lora_B[adapter_name].weight
+                        with torch.no_grad():
+                            delta = (B.float() @ A.float()) * scaling
+                            new_lin.weight.copy_((base_lin.weight.float() + delta).to(base_lin.weight.dtype))
+                    setattr(module, child_name, new_lin)
+                else:
+                    setattr(module, child_name, copy.deepcopy(base_lin))
+            else:
+                ZeroForgettingTurboLM._strip_peft_linears(child, merge=merge)
+        return module
+
+    def enable_fast_inference(self) -> None:
+        """Eliminate PEFT wrapper & disable_adapter() Python dispatch during inference.
+
+        Builds two plain-PyTorch copies of ONLY the Core layers (`core_start..core_end`):
+        - `_fast_base_core`: unmodified base weights (bitwise identical to base LLM!)
+        - `_fast_turbo_core`: LoRA weights merged into plain `nn.Linear`s (zero wrapper overhead!)
+        Leaves the underlying PEFT model untouched.
+        """
+        if not self.has_peft:
+            return
+        device = next(self.backbone.parameters()).device
+        dtype = next(self.backbone.parameters()).dtype
+        core_slices = [self.backbone.layers[i] for i in range(self.core_start, self.core_end)]
+        self._fast_base_core = nn.ModuleList(
+            [self._strip_peft_linears(copy.deepcopy(lyr), merge=False) for lyr in core_slices]
+        ).to(device=device).eval()
+        self._fast_turbo_core = nn.ModuleList(
+            [self._strip_peft_linears(copy.deepcopy(lyr), merge=True) for lyr in core_slices]
+        ).to(device=device).eval()
+        self._fast_turbo_adapter = copy.deepcopy(self.turbo_adapter).to(device=device, dtype=dtype).eval()
+
+    def disable_fast_inference(self) -> None:
+        self._fast_base_core = None
+        self._fast_turbo_core = None
+        self._fast_turbo_adapter = None
+
+    def _run_layer_list(
+        self,
+        hidden_states: torch.Tensor,
+        layers: nn.ModuleList,
+        causal_mask: Optional[torch.Tensor],
+        position_ids: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        past_key_values: Optional[DynamicCache] = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor:
+        for lyr in layers:
+            if past_key_values is not None:
+                layer_out = lyr(
+                    hidden_states,
+                    attention_mask=causal_mask,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    position_embeddings=position_embeddings,
+                )
+            else:
+                layer_out = lyr(
+                    hidden_states,
+                    attention_mask=causal_mask,
+                    position_ids=position_ids,
+                    position_embeddings=position_embeddings,
+                )
+            hidden_states = layer_out[0] if isinstance(layer_out, tuple) else layer_out
+        return hidden_states
 
     def _run_layers(
         self,
@@ -86,14 +172,26 @@ class ZeroForgettingTurboLM(nn.Module):
         causal_mask: Optional[torch.Tensor],
         position_ids: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        past_key_values: Optional[DynamicCache] = None,
+        use_cache: bool = False,
     ) -> torch.Tensor:
         for idx in range(start, end):
-            layer_out = self.backbone.layers[idx](
-                hidden_states,
-                attention_mask=causal_mask,
-                position_ids=position_ids,
-                position_embeddings=position_embeddings,
-            )
+            if past_key_values is not None:
+                layer_out = self.backbone.layers[idx](
+                    hidden_states,
+                    attention_mask=causal_mask,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    position_embeddings=position_embeddings,
+                )
+            else:
+                layer_out = self.backbone.layers[idx](
+                    hidden_states,
+                    attention_mask=causal_mask,
+                    position_ids=position_ids,
+                    position_embeddings=position_embeddings,
+                )
             hidden_states = layer_out[0] if isinstance(layer_out, tuple) else layer_out
         return hidden_states
 
@@ -195,6 +293,78 @@ class ZeroForgettingTurboLM(nn.Module):
             out_dict["step_deltas"] = step_deltas
         return out_dict
 
+    def _step_cached(
+        self,
+        step_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        num_loops: int,
+        base_cache: DynamicCache,
+        loop_caches: Optional[list[DynamicCache]],
+        use_bf16: bool,
+    ) -> torch.Tensor:
+        """Run a single prefill `(1, L)` or decode `(1, 1)` step using exact per-loop DynamicCaches."""
+        fast = self._fast_base_core is not None and self._fast_turbo_core is not None
+        with torch.amp.autocast(device_type=step_ids.device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            if fast:
+                inputs_embeds = self.backbone.embed_tokens(step_ids)
+                position_embeddings = self.backbone.rotary_emb(inputs_embeds, position_ids)
+                e = self._run_layers(
+                    inputs_embeds, 0, self.core_start, None, position_ids, position_embeddings,
+                    past_key_values=base_cache, use_cache=True,
+                )
+                h = self._run_layer_list(
+                    e, self._fast_base_core, None, position_ids, position_embeddings,
+                    past_key_values=base_cache, use_cache=True,
+                )
+                target_rms = h.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+                adapter = self._fast_turbo_adapter if self._fast_turbo_adapter is not None else self.turbo_adapter
+                for t in range(1, num_loops):
+                    h_prev = h
+                    h_in = adapter.inject(h, e)
+                    lc = loop_caches[t - 1] if loop_caches is not None else None
+                    h_core = self._run_layer_list(
+                        h_in, self._fast_turbo_core, None, position_ids, position_embeddings,
+                        past_key_values=lc, use_cache=True,
+                    )
+                    h = adapter.blend(h_prev, h_core, target_rms)
+                h_coda = self._run_layers(
+                    h, self.core_end, self.n_layers, None, position_ids, position_embeddings,
+                    past_key_values=base_cache, use_cache=True,
+                )
+                return self._readout(h_coda[:, -1:, :])[:, -1, :]
+
+            # Fallback PEFT path (when enable_fast_inference() has not been called)
+            with self._adapter_off():
+                inputs_embeds = self.backbone.embed_tokens(step_ids)
+                position_embeddings = self.backbone.rotary_emb(inputs_embeds, position_ids)
+                e = self._run_layers(
+                    inputs_embeds, 0, self.core_start, None, position_ids, position_embeddings,
+                    past_key_values=base_cache, use_cache=True,
+                )
+                h = self._run_layers(
+                    e, self.core_start, self.core_end, None, position_ids, position_embeddings,
+                    past_key_values=base_cache, use_cache=True,
+                )
+                target_rms = h.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+
+            for t in range(1, num_loops):
+                h_prev = h
+                h_in = self.turbo_adapter.inject(h, e)
+                lc = loop_caches[t - 1] if loop_caches is not None else None
+                h_core = self._run_layers(
+                    h_in, self.core_start, self.core_end, None, position_ids, position_embeddings,
+                    past_key_values=lc, use_cache=True,
+                )
+                h = self.turbo_adapter.blend(h_prev, h_core, target_rms)
+
+            with self._adapter_off():
+                h_coda = self._run_layers(
+                    h, self.core_end, self.n_layers, None, position_ids, position_embeddings,
+                    past_key_values=base_cache, use_cache=True,
+                )
+                logits = self._readout(h_coda[:, -1:, :])[:, -1, :]
+        return logits
+
     @torch.no_grad()
     def generate_warp(
         self,
@@ -202,8 +372,9 @@ class ZeroForgettingTurboLM(nn.Module):
         eos_token_id: int,
         num_loops: int = 3,
         max_new_tokens: int = 12,
+        use_cache: bool = True,
     ) -> tuple[list[int], int]:
-        """Greedy autoregressive decoding with recurrent depth (no KV cache needed for short warp traces).
+        """Greedy autoregressive decoding with recurrent depth and optional exact per-loop KV-cache.
 
         Expects `input_ids` of shape `(1, L)`. Stops immediately once `eos_token_id` is generated
         or `max_new_tokens` tokens have been produced.
@@ -214,17 +385,44 @@ class ZeroForgettingTurboLM(nn.Module):
 
         device = input_ids.device
         use_bf16 = device.type == "cuda"
-        cur_ids = input_ids
         generated: list[int] = []
 
-        for _ in range(max_new_tokens):
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                logits = self.forward(cur_ids, attention_mask=None, num_loops=num_loops)["logits"]
-            next_tok = logits[:, -1, :].argmax(dim=-1)
-            next_id = int(next_tok.item())
-            generated.append(next_id)
-            if next_id == eos_token_id:
-                break
-            cur_ids = torch.cat([cur_ids, next_tok.unsqueeze(0)], dim=1)
+        if not use_cache:
+            cur_ids = input_ids
+            for _ in range(max_new_tokens):
+                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    logits = self.forward(cur_ids, attention_mask=None, num_loops=num_loops)["logits"]
+                next_tok = logits[:, -1, :].argmax(dim=-1)
+                next_id = int(next_tok.item())
+                generated.append(next_id)
+                if next_id == eos_token_id:
+                    break
+                cur_ids = torch.cat([cur_ids, next_tok.unsqueeze(0)], dim=1)
+            return generated, len(generated)
+
+        # Exact KV-cached path: base_cache covers non-overlapping Prelude/Core0/Coda;
+        # loop_caches[t-1] covers Core pass t (t=1..num_loops-1).
+        seq_len = input_ids.size(1)
+        base_cache = DynamicCache()
+        loop_caches = [DynamicCache() for _ in range(num_loops - 1)] if num_loops >= 2 else None
+
+        # Step 0: prefill
+        pos_ids = torch.arange(seq_len, device=device).unsqueeze(0)
+        step_logits = self._step_cached(input_ids, pos_ids, num_loops, base_cache, loop_caches, use_bf16)
+        next_tok = step_logits.argmax(dim=-1)
+        next_id = int(next_tok.item())
+        generated.append(next_id)
+
+        cur_pos = seq_len
+        if next_id != eos_token_id:
+            for _ in range(1, max_new_tokens):
+                pos_1 = torch.tensor([[cur_pos]], dtype=torch.long, device=device)
+                step_logits = self._step_cached(next_tok.unsqueeze(0), pos_1, num_loops, base_cache, loop_caches, use_bf16)
+                next_tok = step_logits.argmax(dim=-1)
+                next_id = int(next_tok.item())
+                generated.append(next_id)
+                cur_pos += 1
+                if next_id == eos_token_id:
+                    break
 
         return generated, len(generated)

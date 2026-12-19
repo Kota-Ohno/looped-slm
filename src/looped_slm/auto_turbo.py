@@ -224,3 +224,206 @@ class AutoTurboLM(nn.Module):
             "p_turbo": p_turbo,
             "loops_used": loops_used,
         }
+
+    @torch.no_grad()
+    def generate_auto_warp(
+        self,
+        input_ids: torch.Tensor,
+        eos_token_id: int,
+        num_loops: int = 3,
+        max_new_tokens_on: int = 16,
+        max_new_tokens_off: int = 1,
+        router_thresh: float = 0.5,
+        use_cache: bool = True,
+    ) -> dict:
+        """Self-routed Zero-Forgetting Auto-Warp generation with exact KV-cache reuse.
+
+        Runs Pass 0 (unmodified frozen base Prelude + Core) once to compute `h_0`:
+        - Auto-OFF (`p_turbo < router_thresh`): finishes frozen Coda (bitwise 0.000000
+          identical to unmodified base LLM) and decodes up to `max_new_tokens_off` tokens.
+        - Auto-ON (`p_turbo >= router_thresh`): reuses the already-computed Pass-0 states
+          and `base_cache` with zero wasted prefill, activates `num_loops - 1` Turbo passes
+          using per-loop `DynamicCache`s, and decodes up to `max_new_tokens_on` tokens.
+        """
+        from transformers.cache_utils import DynamicCache
+
+        assert input_ids.dim() == 2 and input_ids.size(0) == 1, f"Expected shape (1, L), got {tuple(input_ids.shape)}"
+        assert num_loops >= 1
+        assert max_new_tokens_on >= 1 and max_new_tokens_off >= 1
+
+        lm = self.turbo_lm
+        device = input_ids.device
+        use_bf16 = device.type == "cuda"
+        seq_len = input_ids.size(1)
+
+        base_cache = DynamicCache() if use_cache else None
+        position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
+
+        # Pass 0: unmodified frozen Prelude + Core (populates base_cache[0..core_end-1] if use_cache)
+        fast = lm._fast_base_core is not None and lm._fast_turbo_core is not None
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            if fast:
+                inputs_embeds = lm.backbone.embed_tokens(input_ids)
+                position_embeddings = lm.backbone.rotary_emb(inputs_embeds, position_ids)
+                e = lm._run_layers(
+                    inputs_embeds, 0, lm.core_start, None, position_ids, position_embeddings,
+                    past_key_values=base_cache, use_cache=use_cache,
+                )
+                h0 = lm._run_layer_list(
+                    e, lm._fast_base_core, None, position_ids, position_embeddings,
+                    past_key_values=base_cache, use_cache=use_cache,
+                )
+                target_rms = h0.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+            else:
+                with lm._adapter_off():
+                    inputs_embeds = lm.backbone.embed_tokens(input_ids)
+                    position_embeddings = lm.backbone.rotary_emb(inputs_embeds, position_ids)
+                    e = lm._run_layers(
+                        inputs_embeds, 0, lm.core_start, None, position_ids, position_embeddings,
+                        past_key_values=base_cache, use_cache=use_cache,
+                    )
+                    h0 = lm._run_layers(
+                        e, lm.core_start, lm.core_end, None, position_ids, position_embeddings,
+                        past_key_values=base_cache, use_cache=use_cache,
+                    )
+                    target_rms = h0.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+
+        h0_query = h0[:, -1, :]
+        p_turbo = float(torch.sigmoid(self.entry_router(h0_query))[0].item())
+
+        # Route 1: Auto-OFF -> exact T=1 unmodified base model
+        if p_turbo < router_thresh or num_loops == 1:
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                if fast:
+                    h_coda = lm._run_layers(
+                        h0, lm.core_end, lm.n_layers, None, position_ids, position_embeddings,
+                        past_key_values=base_cache, use_cache=use_cache,
+                    )
+                    first_logits = lm._readout(h_coda[:, -1:, :])[:, -1, :]
+                else:
+                    with lm._adapter_off():
+                        h_coda = lm._run_layers(
+                            h0, lm.core_end, lm.n_layers, None, position_ids, position_embeddings,
+                            past_key_values=base_cache, use_cache=use_cache,
+                        )
+                        first_logits = lm._readout(h_coda[:, -1:, :])[:, -1, :]
+
+            next_tok = first_logits.argmax(dim=-1)
+            next_id = int(next_tok.item())
+            generated = [next_id]
+            cur_pos = seq_len
+            cur_ids = input_ids
+
+            if next_id != eos_token_id:
+                for _ in range(1, max_new_tokens_off):
+                    if use_cache:
+                        step_ids = next_tok.unsqueeze(0)
+                        step_pos = torch.tensor([[cur_pos]], dtype=torch.long, device=device)
+                        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                            if fast:
+                                emb_s = lm.backbone.embed_tokens(step_ids)
+                                pe_s = lm.backbone.rotary_emb(emb_s, step_pos)
+                                e_s = lm._run_layers(emb_s, 0, lm.core_start, None, step_pos, pe_s, past_key_values=base_cache, use_cache=True)
+                                h_m = lm._run_layer_list(e_s, lm._fast_base_core, None, step_pos, pe_s, past_key_values=base_cache, use_cache=True)
+                                h_s = lm._run_layers(h_m, lm.core_end, lm.n_layers, None, step_pos, pe_s, past_key_values=base_cache, use_cache=True)
+                                step_logits = lm._readout(h_s[:, -1:, :])[:, -1, :]
+                            else:
+                                with lm._adapter_off():
+                                    emb_s = lm.backbone.embed_tokens(step_ids)
+                                    pe_s = lm.backbone.rotary_emb(emb_s, step_pos)
+                                    h_s = lm._run_layers(
+                                        emb_s, 0, lm.n_layers, None, step_pos, pe_s,
+                                        past_key_values=base_cache, use_cache=True,
+                                    )
+                                    step_logits = lm._readout(h_s[:, -1:, :])[:, -1, :]
+                        cur_pos += 1
+                    else:
+                        cur_ids = torch.cat([cur_ids, next_tok.unsqueeze(0)], dim=1)
+                        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                            step_logits = lm.forward(cur_ids, attention_mask=None, num_loops=1)["logits"][:, -1, :]
+                    next_tok = step_logits.argmax(dim=-1)
+                    next_id = int(next_tok.item())
+                    generated.append(next_id)
+                    if next_id == eos_token_id:
+                        break
+
+            return {
+                "generated_ids": generated,
+                "n_tokens": len(generated),
+                "first_logits": first_logits,
+                "turbo_activated": False,
+                "p_turbo": p_turbo,
+                "loops_used": 1,
+            }
+
+        # Route 2: Auto-ON -> reuse Pass-0 states & base_cache, run Turbo loops + Coda!
+        loop_caches = [DynamicCache() for _ in range(num_loops - 1)] if use_cache else None
+        h = h0
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            adapter = lm._fast_turbo_adapter if (fast and lm._fast_turbo_adapter is not None) else lm.turbo_adapter
+            for t in range(1, num_loops):
+                h_prev = h
+                h_in = adapter.inject(h, e)
+                lc = loop_caches[t - 1] if loop_caches is not None else None
+                if fast:
+                    h_core = lm._run_layer_list(
+                        h_in, lm._fast_turbo_core, None, position_ids, position_embeddings,
+                        past_key_values=lc, use_cache=use_cache,
+                    )
+                else:
+                    h_core = lm._run_layers(
+                        h_in, lm.core_start, lm.core_end, None, position_ids, position_embeddings,
+                        past_key_values=lc, use_cache=use_cache,
+                    )
+                h = adapter.blend(h_prev, h_core, target_rms)
+
+            if fast:
+                h_coda = lm._run_layers(
+                    h, lm.core_end, lm.n_layers, None, position_ids, position_embeddings,
+                    past_key_values=base_cache, use_cache=use_cache,
+                )
+                first_logits = lm._readout(h_coda[:, -1:, :])[:, -1, :]
+            else:
+                with lm._adapter_off():
+                    h_coda = lm._run_layers(
+                        h, lm.core_end, lm.n_layers, None, position_ids, position_embeddings,
+                        past_key_values=base_cache, use_cache=use_cache,
+                    )
+                    first_logits = lm._readout(h_coda[:, -1:, :])[:, -1, :]
+
+        next_tok = first_logits.argmax(dim=-1)
+        next_id = int(next_tok.item())
+        generated = [next_id]
+        cur_pos = seq_len
+        cur_ids = input_ids
+
+        if next_id != eos_token_id:
+            for _ in range(1, max_new_tokens_on):
+                if use_cache:
+                    step_logits = lm._step_cached(
+                        next_tok.unsqueeze(0),
+                        torch.tensor([[cur_pos]], dtype=torch.long, device=device),
+                        num_loops=num_loops,
+                        base_cache=base_cache,
+                        loop_caches=loop_caches,
+                        use_bf16=use_bf16,
+                    )
+                    cur_pos += 1
+                else:
+                    cur_ids = torch.cat([cur_ids, next_tok.unsqueeze(0)], dim=1)
+                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                        step_logits = lm.forward(cur_ids, attention_mask=None, num_loops=num_loops)["logits"][:, -1, :]
+                next_tok = step_logits.argmax(dim=-1)
+                next_id = int(next_tok.item())
+                generated.append(next_id)
+                if next_id == eos_token_id:
+                    break
+
+        return {
+            "generated_ids": generated,
+            "n_tokens": len(generated),
+            "first_logits": first_logits,
+            "turbo_activated": True,
+            "p_turbo": p_turbo,
+            "loops_used": num_loops,
+        }

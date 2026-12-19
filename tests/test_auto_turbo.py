@@ -86,6 +86,44 @@ class TestAutoTurboLM(unittest.TestCase):
             self.assertTrue(res_coda["turbo_activated"])
             self.assertGreaterEqual(res_coda["loops_used"], 2)
 
+    def test_auto_warp_off_is_bitwise_identical_and_on_uses_kv_cache(self):
+        torch.manual_seed(7)
+        base, auto_turbo = self._make_auto_turbo()
+        x = torch.randint(1, 128, (1, 10))
+
+        with torch.no_grad():
+            with auto_turbo.turbo_lm._adapter_off():
+                ref_logits = base(input_ids=x, use_cache=False).logits[:, -1, :].clone()
+
+            # Perturb LoRA + turbo weights strongly
+            for _, p in auto_turbo.turbo_lm.named_parameters():
+                if p.requires_grad:
+                    p.fill_(0.2)
+
+            # Force router OFF -> bitwise 0.0 match to unmodified base
+            auto_turbo.entry_router.fc2.weight.zero_()
+            auto_turbo.entry_router.fc2.bias.fill_(-10.0)
+            res_off = auto_turbo.generate_auto_warp(
+                x, eos_token_id=9999, num_loops=3, max_new_tokens_on=6, max_new_tokens_off=3, use_cache=True
+            )
+            self.assertFalse(res_off["turbo_activated"])
+            self.assertEqual(res_off["loops_used"], 1)
+            self.assertEqual(res_off["n_tokens"], 3)
+            self.assertEqual((ref_logits - res_off["first_logits"]).abs().max().item(), 0.0)
+
+            # Force router ON -> matches turbo.generate_warp(use_cache=False) identically
+            auto_turbo.entry_router.fc2.bias.fill_(10.0)
+            ref_gen, ref_n = auto_turbo.turbo_lm.generate_warp(
+                x, eos_token_id=9999, num_loops=3, max_new_tokens=6, use_cache=False
+            )
+            res_on = auto_turbo.generate_auto_warp(
+                x, eos_token_id=9999, num_loops=3, max_new_tokens_on=6, max_new_tokens_off=1, use_cache=True
+            )
+            self.assertTrue(res_on["turbo_activated"])
+            self.assertEqual(res_on["loops_used"], 3)
+            self.assertEqual(res_on["generated_ids"], ref_gen)
+            self.assertEqual(res_on["n_tokens"], ref_n)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -174,3 +174,35 @@ Per-depth accuracy highlights:
 3. **Fair Latency Caveat**: `full_cot_lora`, `standard_warp2`, and `standard_warp3` used HuggingFace `model.generate` **with KV-cache**, whereas `turbo_warp2`/`turbo_warp3` used uncached `generate_warp()` (recomputing Prelude+Core+Coda every token). Even without KV-cache, `turbo_warp2` is **1.88× faster than `full_cot_lora` on OOD** (`275.1` vs `516.6 ms/q`) and **1.59× faster on EXT** (`493.2` vs `785.7 ms/q`). Adding KV-cache to `generate_warp` is the obvious next engineering lever.
 4. **Why `turbo_warp3` lagged `turbo_warp2` (`80.0%` vs `94.2%`)**: Under the identical 800-step budget, `turbo_warp3` ended training at loss `0.0262` (`floss=0.0072`, `sloss=0.0451`) — **5× higher** than `turbo_warp2`'s `0.0051` (`floss=0.0006`, `sloss=0.0096`). Sample traces show `turbo_warp3` occasionally drifted one node off the stride-3 index or emitted `<EOS>` early; `K=2` (`T=3`) hit the sweet spot for convergence, extrapolation, and stability.
 
+---
+
+## Milestone 5 — KV-Cached Auto-Warp SLM (Full Integration of M2 + M3 + M4 + Fast Merged Core) (ACHIEVED — 2026-12-19)
+
+### Engineering Diagnosis & Breakthrough
+1. **Per-loop `DynamicCache` KV-Caching**: Added `use_cache=True` to `ZeroForgettingTurboLM.generate_warp()` and `AutoTurboLM.generate_auto_warp()` (`base_cache` covers non-overlapping Prelude/Core0/Coda; `loop_caches[t-1]` covers Core pass `t=1..T-1`). Verified `0.00000000` FP32 diff on both Llama and Qwen2 (**12/12 unit tests PASS**).
+2. **Why naive PEFT `DynamicCache` was only `0.95–1.02×` faster than uncached**: Micro-profiling on `Qwen2.5-0.5B-Instruct` (AMD Radeon 8060S, `bsz=1`, prompt `len=112`) revealed the real bottleneck was **Python/PEFT dispatch, NOT FLOPs**:
+   - Pure base 8L manual forward: **`5.28 ms`** (`24L = 16.22 ms`)
+   - PEFT 8L adapters ON: **`12.12 ms`** (2.3× slower from 56 LoRA Linear wrappers!)
+   - PEFT 8L adapters OFF: **`12.81 ms`** (2.4× slower even when bypassed!)
+   - `_adapter_off()` walk alone: **`7.32 ms`** per call (`×2 = 14.6 ms/tok`!)
+   - Result: `KV decode 1 tok (70.75 ms)` ≈ `KV prefill len=112 (71.17 ms)`!
+3. **Solution (`enable_fast_inference()` in `src/looped_slm/turbo.py`)**: At inference time only, build two plain-PyTorch copies of ONLY the 8 Core layers (~260 MB total in 89 GiB VRAM, leaving underlying PEFT untouched): `_fast_base_core` (unmodified base weights, zero-forgetting!) and `_fast_turbo_core` (LoRA merged into plain `nn.Linear`).
+
+### Verified Results (`runs/m5_auto_warp_kv_qwen05b_ja/seed_42/summary.json`)
+- **Zero-Forgetting & Hard-Negative Entry Router (`58,369` params, trained with 20 normal + 20 ptr hard + 10 `経路` hard negatives)**:
+  - Unseen General JA (30 prompts: 12 normal + 12 hard + 6 new `経路` hard): **`0/30` (0.0% FP)**!
+  - General JA PPL (8 texts): **`15.4264 (+0.0000)`**, **`0/8` FP**.
+  - Unseen Paraphrase Warp (`条件：…道のり：`, N=30): **`30/30 (100.0%)` router recall** *(honest note: Turbo Core accuracy on the unseen template was `16.7%`, showing the router generalized structurally while the Core adapter itself was trained only on `規則：…経路：`)*.
+  - Exactness (PEFT KV vs uncached): `val_id 120/120 (100.0%)`, `ood_5_8 120/120 (100.0%)`, `ext_9_12 117/120 (97.5%)` (all 3 BF16 rounding diffs resolved in favor of KV: `95.8%` vs `94.2%`).
+  - Note on `max_logit_diff=0.0625` in Eval 1/5: exact 1-ULP BF16 rounding difference between full SDPA prefill vs layer-by-layer cached forward (FP32 diff is `0.00000000`; PPL delta is `+0.0000`).
+
+| Configuration | Gen JA (24) `ms/q` | ID (`D=1..4`) | **OOD (`D=5..8`)** | **EXT (`D=9..12`)** | Mixed 50/50 | **Speedup vs M4 `full_cot_lora`** |
+| --- | ---: | --- | --- | --- | ---: | ---: |
+| M4 `full_cot_lora` (KV, PPL `+7.90`) | — | 97.5% (`325.0 ms`) | 97.5% (`516.6 ms`) | 95.0% (`785.7 ms`) | — | `1.00×` |
+| M5 `auto_warp2` (PEFT, uncached) | 64.3* | 96.7% (`157.3 ms`) | 95.8% (`276.3 ms`) | 94.2% (`433.5 ms`) | 202.4 ms* | `1.87× / 1.81×` |
+| M5 `auto_warp2` (PEFT + KV-cache) | 36.0 | 96.7% (`160.5 ms`) | 95.8% (`284.4 ms`) | **95.8%** (`425.5 ms`) | 192.3 ms | `1.81× / 1.85×` |
+| **M5 FAST Merged-Core `auto_warp2` (KV)** | **`21.5 ms`** | **96.7% (`83.1 ms`)** | **95.8% (`144.8 ms`)** | **95.8% (`247.1 ms`)** | **`103.7 ms`** | **`3.57× OOD / 3.18× EXT`!!** |
+
+*(Mixed 50/50: 24 unseen General JA 1st-token + 12 OOD + 12 EXT. `always_nc` row uses always-on uncached `turbo_warp2` on General JA.)*
+
+

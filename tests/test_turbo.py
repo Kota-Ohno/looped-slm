@@ -4,7 +4,7 @@ import unittest
 
 import torch
 from peft import LoraConfig, get_peft_model
-from transformers import LlamaConfig, LlamaForCausalLM
+from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
 
 from looped_slm.turbo import ZeroForgettingTurboLM
 
@@ -120,6 +120,73 @@ class TestZeroForgettingTurboLM(unittest.TestCase):
         gen_t1, n_t1 = turbo.generate_warp(x, eos_token_id=base_first, num_loops=1, max_new_tokens=4)
         self.assertEqual(gen_t1, [base_first])
         self.assertEqual(n_t1, 1)
+
+    def test_generate_warp_kv_cache_matches_uncached_exactly(self):
+        from transformers.cache_utils import DynamicCache
+
+        for arch_name, cfg_cls, mod_cls in [
+            ("Llama", LlamaConfig, LlamaForCausalLM),
+            ("Qwen2", Qwen2Config, Qwen2ForCausalLM),
+        ]:
+            torch.manual_seed(42)
+            cfg = cfg_cls(
+                vocab_size=128,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=6,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+                max_position_embeddings=64,
+            )
+            base = mod_cls(cfg).eval()
+            lora_cfg = LoraConfig(
+                r=4,
+                lora_alpha=8,
+                target_modules=["q_proj", "v_proj"],
+                layers_to_transform=[2, 3],
+                bias="none",
+            )
+            peft_model = get_peft_model(base, lora_cfg)
+            turbo = ZeroForgettingTurboLM(peft_model, core_start=2, core_end=4)
+            with torch.no_grad():
+                for _, p in turbo.named_parameters():
+                    if p.requires_grad:
+                        p.fill_(0.15)
+            turbo.eval()
+
+            x = torch.randint(1, 128, (1, 10))
+            for n_loops in (1, 3):
+                gen_nc, n_nc = turbo.generate_warp(x, eos_token_id=9999, num_loops=n_loops, max_new_tokens=6, use_cache=False)
+                gen_kv, n_kv = turbo.generate_warp(x, eos_token_id=9999, num_loops=n_loops, max_new_tokens=6, use_cache=True)
+                self.assertEqual(gen_kv, gen_nc, f"{arch_name} T={n_loops}: KV tokens {gen_kv} != uncached {gen_nc}")
+                self.assertEqual(n_kv, n_nc)
+
+                # Verify single-step decoded logits match within 1e-4 (FP32)
+                full_seq = torch.cat([x, torch.tensor([gen_nc[:2]], dtype=torch.long)], dim=1)
+                with torch.no_grad():
+                    ref_logits = turbo(full_seq, attention_mask=None, num_loops=n_loops)["logits"][:, -1, :]
+                    bc = DynamicCache()
+                    lc = [DynamicCache() for _ in range(n_loops - 1)] if n_loops >= 2 else None
+                    _ = turbo._step_cached(full_seq[:, :-1], torch.arange(full_seq.size(1) - 1).unsqueeze(0), n_loops, bc, lc, False)
+                    kv_logits = turbo._step_cached(full_seq[:, -1:], torch.tensor([[full_seq.size(1) - 1]]), n_loops, bc, lc, False)
+                    diff = (ref_logits - kv_logits).abs().max().item()
+                    self.assertLess(diff, 1e-4, f"{arch_name} T={n_loops}: KV logit diff {diff} >= 1e-4")
+
+            # Also verify enable_fast_inference() merged Core matches PEFT KV-cache within 1e-4
+            turbo.enable_fast_inference()
+            gen_fast, n_fast = turbo.generate_warp(x, eos_token_id=9999, num_loops=3, max_new_tokens=6, use_cache=True)
+            gen_ref, n_ref = turbo.generate_warp(x, eos_token_id=9999, num_loops=3, max_new_tokens=6, use_cache=False)
+            self.assertEqual(gen_fast, gen_ref, f"{arch_name} fast merged != uncached PEFT")
+            self.assertEqual(n_fast, n_ref)
+            full_seq = torch.cat([x, torch.tensor([gen_ref[:2]], dtype=torch.long)], dim=1)
+            with torch.no_grad():
+                ref_l = turbo(full_seq, attention_mask=None, num_loops=3)["logits"][:, -1, :]
+                bc = DynamicCache()
+                lc = [DynamicCache(), DynamicCache()]
+                _ = turbo._step_cached(full_seq[:, :-1], torch.arange(full_seq.size(1) - 1).unsqueeze(0), 3, bc, lc, False)
+                fast_l = turbo._step_cached(full_seq[:, -1:], torch.tensor([[full_seq.size(1) - 1]]), 3, bc, lc, False)
+                self.assertLess((ref_l - fast_l).abs().max().item(), 1e-4)
+            turbo.disable_fast_inference()
 
 
 if __name__ == "__main__":
