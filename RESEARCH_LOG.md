@@ -234,5 +234,43 @@ ONE adapter (`turbo_warp2`, `1200` steps) + ONE `58,369`-param Pass-0 Entry Rout
 - **Pointer Chasing (`recall 100%`)**: ID **`99.17%`** (up from `96.67%`!), OOD **`98.33%`** (up from `95.83%`, beating single-task `full_cot_lora` `97.5%`!), EXT **`95.83%` @ `143.98 ms`**.
 - **Stateful Arithmetic (`K=2, recall 100%`)**: ID `38.3%`, OOD `25.8%`, EXT `13.3%` *(limited by the same `K=2` 6-op fusion wall identified in Part A)*.
 
+---
+
+## Milestone 7 — Scaling Law (`0.5B` vs `1.5B`), `D=1..20` Extreme-Depth Cliff, & 3-Seed Rigor (ACHIEVED — 2026-12-19)
+
+### Setup (`scripts/run_m7_scaling_and_limits.py`, `runs/m7_scaling_and_limits/summary.json`)
+- **24 verified unique single-token JA entities**: `['大阪','京都','春','夏','秋','冬','山','川','海','森','星','月','花','鳥','風','雪','雲','雨','光','音','色','夢','空','火']`.
+- **5 strictly disjoint 0-leakage splits** (`80` examples each = 20 per depth, `num_nodes=24`): `id_1_4` (`D=1..4`), `ood_5_8` (`D=5..8`), `ext1_9_12` (`D=9..12`), `ext2_13_16` (`D=13..16`), `ext3_17_20` (`D=17..20`, **5× training depth**!).
+- All `turbo_warp` models evaluated with Fast Merged-Core KV-cache (`enable_fast_inference()`).
+
+### Part A — `Qwen/Qwen2.5-0.5B-Instruct` 3-Seed Rigor (`seed=42, 123, 456`)
+Base General JA PPL: **`15.4264`**
+
+| Model | Gen JA PPL (Δ) | `ID` (`1..4`) | `OOD` (`5..8`) | `EXT1` (`9..12`) | `EXT2` (`13..16`) | **`EXT3` (`17..20`)** | Lat `EXT3` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `full_cot_lora` (`s=42`) | 23.24 (`+7.81`) | 100.0% | 98.8% | 98.8% | 100.0% | **95.0%** (`45.7t`) | 1125 ms |
+| `standard_warp2` (3-seed mean±std) | 59.90±11.96 (`+44.47`) | 99.2±1.2% | 90.4±4.3% | 76.7±17.5% | 66.7±17.4% | 68.8±25.6% (`9.0t`) | 176 ms |
+| **`turbo_warp2` (3-seed mean±std)** | **`15.43±0.00 (+0.0000)`** | **99.6±0.6%** | **90.8±4.1%** | **78.8±12.4%** | **66.7±19.3%** | **61.3±23.3%** (`9.1t`) | 438 ms |
+| *(best seed `s=456` `turbo_warp2`)* | *`15.43 (+0.0000)`* | *`100.0%`* | *`96.3%`* | *`95.0%`* | *`92.5%`* | ***`93.8%`*** *(`10.1t`)* | *476 ms* |
+
+- **Critical 3-Seed Insight**: A single lucky seed (`s=456`: `93.8%` on `D=17..20`, only 2 `early_eos` errors!) would have hidden high seed variance (`s=42`: `50.0%`, `s=123`: `40.0%`).
+- **Geometric Compounding Fit & Root Cause of the Cliff**: Estimating `p_hop = 0.9729` from OOD predicts `EXT1=86.0%, EXT2=81.4%, EXT3=77.0%`, whereas observed 3-seed mean drops faster (`78.8%, 66.7%, 61.3%`). Error taxonomy proves **`early_eos`**, NOT off-chain hops, drives the steep tail drop (e.g., `0.5B turbo_warp2 s=123` `EXT3`: `early_eos=41, off_chain=7, max_tokens=0`; `std_warp2 s=123`: `early_eos=48, off_chain=3`).
+
+### Part B — Scale-Up Verification on `Qwen/Qwen2.5-1.5B-Instruct` (`28L`, Core `9..19`, `seed=42`)
+Base General JA PPL: **`8.0073`** (`grad_accum=2`, `micro_bs=8`, `max_steps=800`)
+
+| Model | Gen JA PPL (Δ) | `T=1` diff | `ID` (`1..4`) | `OOD` (`5..8`) | `EXT1` (`9..12`) | `EXT2` (`13..16`) | **`EXT3` (`17..20`)** | Toks / Lat (`EXT3`) | Speedup vs CoT (`EXT3`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1.5B full_cot_lora` | 9.64 (`+1.63`) | — | 100.0% | 100.0% | 100.0% | 98.8% | **100.0%** | `42.8t` / `1579 ms` | `1.00×` |
+| `1.5B standard_warp2` | 12.38 (`+4.37`) | — | 97.5% | **100.0%** | 97.5% | 96.3% | **100.0%** | `10.1t` / `269 ms` | **`5.87×`** |
+| **`1.5B turbo_warp2` (`K=2, T=3`)** | **`8.01 (+0.0000)`** | **`0.000000`** | **100.0%** | **98.8%** | **96.3%** | **93.8%** | **`88.8%`** | `10.0t` / `512 ms` | **`3.08×`** |
+| **`1.5B turbo_warp3` (`K=3, T=4`)** | **`8.01 (+0.0000)`** | **`0.000000`** | **100.0%** | **97.5%** | **96.3%** | **88.8%** | **`85.0%`** | **`8.5t` / `415 ms`** | **`3.81×`** (`OOD 4.70×`!) |
+
+### Key Scaling Takeaways
+1. **Model scale (`0.5B → 1.5B`) unlocks `K=3` (`turbo_warp3`)**: At `0.5B` (M4), `turbo_warp3` stalled at loss `0.0262` and `80.0%` on `D=9..12`. At `1.5B`, under the exact same 800 steps, final loss dropped **9.2×** (`0.0262 -> 0.00285`), `D=9..12` leaped **+16.3 pp (`80.0% -> 96.3%`)**, and **`D=17..20` (5× depth!) hit `85.0%` with `5.05×` fewer tokens (`8.46` vs `42.75`) and `3.81×` faster wall-clock latency (`415` vs `1579 ms`)**!
+2. **Scale drastically suppresses `early_eos`**: On `EXT3 (D=17..20)`, `1.5B turbo_warp2` had only `6` `early_eos` errors and `3` `off_chain_hop` errors out of `80` queries (`88.8%`, **+27.5 pp** over `0.5B` 3-seed mean!), while maintaining exact **`0.000000` bitwise identity (`+0.0000` PPL)**.
+3. **Knowledge destruction shrinks with scale but never hits zero without bypass**: General JA PPL delta of `standard_warp2` improved from `+44.47` (`0.5B`) to `+4.37` (`1.5B`), and `full_cot_lora` from `+7.81` to `+1.63` — still nonzero, proving the structural value of `ZeroForgettingTurboLM` even at `1.5B`.
+
+
 
 
