@@ -138,3 +138,39 @@ Base General-Japanese PPL: `15.4264` (0-leakage splits: `ID D=1..3`, `OOD D=4..6
   - **v3 (`latent_gate`, Coda×1)**: **`78.3 ms/q`** (**1.36× faster than Fixed `T=6`**, **1.17× faster than v1**, **~7.4× faster than CoT's `580.5 ms/q`**)
   - v1 (`coda_conf`, Coda×T): `91.5 ms/q`
   - Fixed `T=6`: `106.8 ms/q`
+
+---
+
+## Milestone 4 — Zero-Forgetting Latent-Warp CoT (Stride-K Hybrid) on Japanese `Qwen2.5-0.5B-Instruct` (ACHIEVED — 2026-12-19)
+
+### Concept & Implementation
+- **Idea**: Combine explicit CoT's unbounded depth extrapolation with `ZeroForgettingTurboLM`'s latent multi-hop thinking: emit only **every `K`-th checkpoint node** explicitly while executing `K` hops silently inside recurrent Turbo passes (`num_loops = K + 1`: Pass 0 frozen base + `K` Turbo passes).
+- **Code**: Added `ZeroForgettingTurboLM.generate_warp()` in `src/looped_slm/turbo.py` (with unit test `test_generate_warp_stops_at_eos_and_respects_max_tokens`, suite now **9/9 PASS**) and 5-way benchmark script `scripts/run_m4_hybrid_warp_ja.py`.
+- **Anti-leakage & Tokenization Guarantees**:
+  - Disjoint splits verified by `verify_disjoint_pointer_splits`: `val_id` (`120`, `D=1..4`), `ood_5_8` (`120`, `D=5..8`), `ext_9_12` (`120`, `D=9..12`). All hashes excluded from online streaming.
+  - Entity names (`['大阪', '京都', '春', '夏', '秋', '冬', '山', '川', '海', '森', '星', '月', '花', '鳥', '風', '雪']`) are appended directly as exact single-token IDs (never string-joined and re-tokenized).
+  - Core `layers[8..15]` Attention+FFN LoRA (`r=16, alpha=32`), `max_steps=800`, `batch_size=16`, `lr=3e-4`, 3-stage curriculum `D=[1..2] -> [1..3] -> [1..4]`.
+
+### Verified 5-Way Comparison (`runs/m4_hybrid_warp_qwen05b_ja/seed_42/summary.json`)
+Base General Japanese PPL: **`15.4264`**
+
+| Model | Stride / Loops | General JA PPL (Δ) | `T=1` max diff | ID (`D=1..4`) | **OOD (`D=5..8`)** | **EXT (`D=9..12`)** | Mean Toks (OOD / EXT) | Latency `ms/q` (OOD / EXT) |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `full_cot_lora` | `K=1 / T=1` | 23.3311 (`+7.9047`) | no-bypass | 97.5% | **97.5%** | **95.0%** | 19.1 / 27.6 | 516.6 / 785.7 |
+| `standard_warp2` | `K=2 / T=1` | 38.1531 (`+22.7267`) | no-bypass | **99.2%** | 95.8% | 89.2% | 4.5 / 6.3 | **135.4 / 169.8** *(KV-cache)* |
+| `standard_warp3` | `K=3 / T=1` | 43.6839 (`+28.2575`) | no-bypass | 98.3% | 91.7% | 81.7% | **3.6 / 5.0** | 158.4 / 203.2 *(KV-cache)* |
+| **`turbo_warp2`** | **`K=2 / T=3`** | **`15.4264 (+0.0000)`** | **`0.000000`** | 96.7% | **95.8%** | **94.2%** | **4.4 / 6.4** | 275.1 / 493.2 *(no cache)* |
+| `turbo_warp3` | `K=3 / T=4` | **`15.4264 (+0.0000)`** | **`0.000000`** | 97.5% | 80.0% | 80.0% | 3.9 / 5.8 | 384.1 / 453.5 *(no cache)* |
+
+Per-depth accuracy highlights:
+- `full_cot_lora`: `OOD {5:1.00, 6:1.00, 7:0.93, 8:0.97}` | `EXT {9:0.97, 10:0.90, 11:0.97, 12:0.97}`
+- `standard_warp2`: `OOD {5:0.97, 6:0.97, 7:0.97, 8:0.93}` | `EXT {9:0.93, 10:0.97, 11:0.83, 12:0.83}`
+- **`turbo_warp2`**: `OOD {5:0.97, 6:0.97, 7:0.93, 8:0.97}` | `EXT {9:0.90, 10:0.97, 11:1.00, 12:0.90}`
+- `turbo_warp3`: `OOD {5:0.90, 6:0.80, 7:0.77, 8:0.73}` | `EXT {9:0.87, 10:0.80, 11:0.77, 12:0.77}`
+
+### Honest 4-Axis Analysis & Key Takeaways
+1. **Zero-Forgetting + Extreme Depth Extrapolation**: `turbo_warp2` preserves exact **`0.000000` bitwise identity** (`+0.0000` PPL) when Turbo is OFF, yet matches `full_cot_lora` within **0.8 pp** on **3× training depth** `EXT (D=9..12)` (**94.2% vs 95.0%**, beating `standard_warp2` by **+5.0 pp** whose PPL collapsed by **`+22.73`**).
+2. **4.3× Token Compression**: `turbo_warp2` solves `D=9..12` in **`6.4` tokens** vs `27.6` tokens for `full_cot_lora` (and `4.4` vs `19.1` on `OOD`).
+3. **Fair Latency Caveat**: `full_cot_lora`, `standard_warp2`, and `standard_warp3` used HuggingFace `model.generate` **with KV-cache**, whereas `turbo_warp2`/`turbo_warp3` used uncached `generate_warp()` (recomputing Prelude+Core+Coda every token). Even without KV-cache, `turbo_warp2` is **1.88× faster than `full_cot_lora` on OOD** (`275.1` vs `516.6 ms/q`) and **1.59× faster on EXT** (`493.2` vs `785.7 ms/q`). Adding KV-cache to `generate_warp` is the obvious next engineering lever.
+4. **Why `turbo_warp3` lagged `turbo_warp2` (`80.0%` vs `94.2%`)**: Under the identical 800-step budget, `turbo_warp3` ended training at loss `0.0262` (`floss=0.0072`, `sloss=0.0451`) — **5× higher** than `turbo_warp2`'s `0.0051` (`floss=0.0006`, `sloss=0.0096`). Sample traces show `turbo_warp3` occasionally drifted one node off the stride-3 index or emitted `<EOS>` early; `K=2` (`T=3`) hit the sweet spot for convergence, extrapolation, and stability.
+

@@ -194,3 +194,37 @@ class ZeroForgettingTurboLM(nn.Module):
         if return_diagnostics:
             out_dict["step_deltas"] = step_deltas
         return out_dict
+
+    @torch.no_grad()
+    def generate_warp(
+        self,
+        input_ids: torch.Tensor,
+        eos_token_id: int,
+        num_loops: int = 3,
+        max_new_tokens: int = 12,
+    ) -> tuple[list[int], int]:
+        """Greedy autoregressive decoding with recurrent depth (no KV cache needed for short warp traces).
+
+        Expects `input_ids` of shape `(1, L)`. Stops immediately once `eos_token_id` is generated
+        or `max_new_tokens` tokens have been produced.
+        """
+        assert input_ids.dim() == 2 and input_ids.size(0) == 1, f"Expected shape (1, L), got {tuple(input_ids.shape)}"
+        assert num_loops >= 1
+        assert max_new_tokens >= 1
+
+        device = input_ids.device
+        use_bf16 = device.type == "cuda"
+        cur_ids = input_ids
+        generated: list[int] = []
+
+        for _ in range(max_new_tokens):
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                logits = self.forward(cur_ids, attention_mask=None, num_loops=num_loops)["logits"]
+            next_tok = logits[:, -1, :].argmax(dim=-1)
+            next_id = int(next_tok.item())
+            generated.append(next_id)
+            if next_id == eos_token_id:
+                break
+            cur_ids = torch.cat([cur_ids, next_tok.unsqueeze(0)], dim=1)
+
+        return generated, len(generated)

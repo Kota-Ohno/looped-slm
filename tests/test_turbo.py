@@ -87,6 +87,40 @@ class TestZeroForgettingTurboLM(unittest.TestCase):
         lora_grads = [p.grad for n, p in turbo.named_parameters() if "lora_" in n and p.requires_grad]
         self.assertTrue(any(g is not None and g.abs().sum().item() > 0 for g in lora_grads))
 
+    def test_generate_warp_stops_at_eos_and_respects_max_tokens(self):
+        torch.manual_seed(2)
+        base = self._make_tiny_llama()
+        lora_cfg = LoraConfig(
+            r=4,
+            lora_alpha=8,
+            target_modules=["q_proj", "v_proj"],
+            layers_to_transform=[2, 3],
+            bias="none",
+        )
+        peft_model = get_peft_model(base, lora_cfg)
+        turbo = ZeroForgettingTurboLM(peft_model, core_start=2, core_end=4)
+        turbo.eval()
+
+        x = torch.randint(1, 128, (1, 6))
+        # Case 1: max_new_tokens cap is respected even if EOS is never emitted
+        gen_cap, n_cap = turbo.generate_warp(x, eos_token_id=9999, num_loops=3, max_new_tokens=4)
+        self.assertEqual(len(gen_cap), 4)
+        self.assertEqual(n_cap, 4)
+
+        # Case 2: stops immediately when the greedy first token equals eos_token_id
+        with torch.no_grad():
+            first_tok = int(turbo(x, attention_mask=None, num_loops=3)["logits"][:, -1, :].argmax(dim=-1).item())
+        gen_eos, n_eos = turbo.generate_warp(x, eos_token_id=first_tok, num_loops=3, max_new_tokens=6)
+        self.assertEqual(gen_eos, [first_tok])
+        self.assertEqual(n_eos, 1)
+
+        # Case 3: num_loops=1 matches bitwise base greedy token
+        with torch.no_grad():
+            base_first = int(base(input_ids=x, use_cache=False).logits[:, -1, :].argmax(dim=-1).item())
+        gen_t1, n_t1 = turbo.generate_warp(x, eos_token_id=base_first, num_loops=1, max_new_tokens=4)
+        self.assertEqual(gen_t1, [base_first])
+        self.assertEqual(n_t1, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
