@@ -108,15 +108,33 @@ Base General-Japanese PPL: `15.4264` (0-leakage splits: `ID D=1..3`, `OOD D=4..6
 - **Pass-0 Entry Router (`TurboEntryRouter`, 58,369 params = 0.01% of model)**: Reads the frozen unmodified Pass-0 hidden state `h_0` (zero extra forward pass) and decides Turbo OFF (`T=1`, bitwise `0.000000` identical to base) vs Turbo ON.
 - Trained with **Hard Negatives** (ordinary Japanese questions intentionally containing `規則`, `大阪`, `京都`, `出発`, `最終地点`, `つながる`, etc.) to prevent keyword cheating.
 
-### Results (`runs/m3_auto_turbo_qwen05b_ja/seed_42/summary.json`)
-| Split (All Strictly Unseen) | N | Turbo Activated | Auto-Turbo Acc | Fixed T=6 Acc | Mean Loops `T` (by depth) | Mean Latency |
-| --- | ---: | ---: | ---: | ---: | --- | ---: |
-| General JA (Normal) | 12 | **0/12 (0.0% FP)** | — | — | **1.00** | **40.6 ms** |
-| General JA (**Hard Negatives**) | 12 | **0/12 (0.0% FP)** | — | — | **1.00** | **41.7 ms** |
-| General JA Perplexity | 8 | **0/8 (0.0% FP)** | PPL **15.4264** (`+0.0000`) | — | **1.00** | — |
-| Reasoning ID (`D=1..3`) | 150 | **100.0% recall** | **98.7%** | 99.3% | **4.01** (`D1:3.0, D2:4.1, D3:5.0`) | 131.8 ms |
-| Reasoning OOD (`D=4..6`) | 150 | **100.0% recall** | 41.3% | **52.0%** | **5.35** (`D4:5.1, D5:5.4, D6:5.6`) | 170.3 ms |
-| **Unseen Paraphrase** (`条件：...終点は`) | 30 | **100.0% recall** | 73.3% | **90.0%** | **3.70** (`D1:3.0, D2:3.7, D3:4.4`) | 135.1 ms |
+### Progression: v1 (`coda_conf`) → v2 (`h_t + rel_delta` Trap) → v3 (Step-Invariant `h_t`-only Gate)
+1. **v1 (`coda_conf`, `runs/m3_auto_turbo_qwen05b_ja/seed_42/summary.json`)**: Ran the full 8-layer Coda on every loop step to check softmax stability.
+   - General JA: `0/12` normal FP, `0/12` hard-neg FP, PPL `15.4264` (`+0.0000`).
+   - ID `98.7%` (`T=4.01`, `131.8 ms`), OOD `41.3%` (`T=5.35`, `170.3 ms` vs Fixed `T=6` `52.0%`), Paraphrase `73.3%` (`135.1 ms`).
+   - Mixed 50/50 latency: `96.1 ms/q` vs Fixed `T=6` `115.8 ms/q`.
+2. **v2 (`h_t + h_t - h_{t-1} + rel_delta` trained on `T=2..7`, `runs/m3_auto_turbo_v2_qwen05b_ja/seed_42/summary.json`)**: Single Coda readout cut latency dramatically (`67.9 ms/q` mixed!), **BUT** fell into a **step-counter shortcut trap** on OOD:
+   - Diagnostic (`task-537`): `p_halt` jumped to `0.99–1.00` at `T=5` for **every** depth `D=1..6`, and `rel_delta` collapsed from `~0.34` at `T=4` to `~0.22` at `T=5` regardless of depth (matching `T_train in [4, 6]`). Since 100% of `T>=5` training labels were `halt=1`, the gate learned `"if T>=5, always halt"`.
+   - Result: OOD stalled at `T=4.94` (`43.3%`, range `42.7–44.0%` across `halt_thresh=0.50–0.92`).
+3. **v3 (Step-Invariant `h_t`-only `TurboHaltingGate`, 58,369 params, trained ONLY on balanced steps `T=3, 4`, `runs/m3_auto_turbo_v3_qwen05b_ja/seed_42/summary.json`)**:
+   - Removing `rel_delta` and training strictly on `T=3, 4` (where both `halt=0` and `halt=1` exist, `pos_rate=0.500`, 480 step vectors) destroyed the `T=5` shortcut while keeping Coda running **only once** at exit!
 
-- **Mixed 50/50 Workload Latency**: Auto-Turbo **`96.1 ms/q`** vs Fixed `T=6` **`115.8 ms/q`** (1.20× speedup, **~6× faster than CoT's 580.5 ms/q**).
-- **Key Engineering Insight**: Running the full 8-layer Coda on every loop step to check softmax confidence added ~40–50ms of Coda overhead on Turbo-ON queries; replacing per-step Coda readout with a lightweight `h_t`-only halting probe (running Coda only once at exit) is the clear next optimization.
+### Verified Side-by-Side Results (`runs/m3_auto_turbo_v3_qwen05b_ja/seed_42/summary.json`)
+| Split (All Strictly Unseen) | N | Recall / FP | **v3 (`latent_gate`, Coda×1)** | v1 (`coda_conf`, Coda×T) | Fixed `T=6` |
+| --- | ---: | ---: | --- | --- | --- |
+| General JA (Normal) | 12 | **0/12 (0.0% FP)** | `T=1.00`, **38.4 ms** | — | — |
+| General JA (**Hard Negatives**) | 12 | **0/12 (0.0% FP)** | `T=1.00`, **40.3 ms** | — | — |
+| General JA Perplexity | 8 | **0/8 (0.0% FP)** | **PPL 15.4264 (`+0.0000`)** | — | — |
+| Reasoning ID (`D=1..3`) | 150 | **100.0% recall** | **99.3%**, `T=4.50` (`D1:3.0, D2:4.2, D3:6.2`), **96.8 ms** | 98.7%, `T=4.01`, 121.1 ms | 99.3%, 106.1 ms |
+| Reasoning OOD (`D=4..6`) | 150 | **100.0% recall** | **49.3%** (`50.7% @ th=0.70`), `T=7.03` (`D4:0.84, D5:0.32, D6:0.32`), **137.8 ms** | 41.3%, `T=5.35`, 166.3 ms | 52.0%, 107.4 ms |
+| **Unseen Paraphrase** (`条件：…終点は`) | 30 | **100.0% recall** | **73.3%**, `T=3.47`, **77.4 ms** | 73.3%, `T=3.70`, 107.5 ms | 90.0%, 104.7 ms |
+
+- **Diagnostic `halt_thresh` Sweep (Report Only)**:
+  - `th=0.45`: ID `99.3%` (`T=4.49`) | OOD `48.7%` (`T=7.01`)
+  - `th=0.50`: ID `99.3%` (`T=4.50`) | OOD `49.3%` (`T=7.03`)
+  - `th=0.60`: ID `99.3%` (`T=4.61`) | OOD `49.3%` (`T=7.08`)
+  - `th=0.70`: ID `99.3%` (`T=4.67`) | OOD `50.7%` (`T=7.16`)
+- **Mixed 50/50 Workload Latency** (50% General JA + 50% ID/OOD Reasoning):
+  - **v3 (`latent_gate`, Coda×1)**: **`78.3 ms/q`** (**1.36× faster than Fixed `T=6`**, **1.17× faster than v1**, **~7.4× faster than CoT's `580.5 ms/q`**)
+  - v1 (`coda_conf`, Coda×T): `91.5 ms/q`
+  - Fixed `T=6`: `106.8 ms/q`

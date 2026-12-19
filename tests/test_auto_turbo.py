@@ -61,10 +61,30 @@ class TestAutoTurboLM(unittest.TestCase):
             # Force router to output ON (bias = +10.0)
             auto_turbo.entry_router.fc2.weight.zero_()
             auto_turbo.entry_router.fc2.bias.fill_(10.0)
-            res = auto_turbo.infer_single(x, attention_mask=am, max_loops=6, router_thresh=0.5, conf_thresh=0.999)
-            self.assertTrue(res["turbo_activated"])
-            self.assertGreaterEqual(res["loops_used"], 2)
-            self.assertLessEqual(res["loops_used"], 6)
+
+            # 1) Force latent halting gate to halt immediately at min_turbo_loops=2
+            auto_turbo.halting_gate.fc2.weight.zero_()
+            auto_turbo.halting_gate.fc2.bias.fill_(10.0)
+            res_early = auto_turbo.infer_single(
+                x, attention_mask=am, max_loops=6, halting_mode="latent_gate", min_turbo_loops=2
+            )
+            self.assertTrue(res_early["turbo_activated"])
+            self.assertEqual(res_early["loops_used"], 2)
+
+            # 2) Force latent halting gate to NEVER halt -> runs full max_loops=6
+            auto_turbo.halting_gate.fc2.bias.fill_(-10.0)
+            res_full = auto_turbo.infer_single(
+                x, attention_mask=am, max_loops=6, halting_mode="latent_gate", min_turbo_loops=2
+            )
+            self.assertTrue(res_full["turbo_activated"])
+            self.assertEqual(res_full["loops_used"], 6)
+
+            # 3) Legacy coda_conf mode still works
+            res_coda = auto_turbo.infer_single(
+                x, attention_mask=am, max_loops=6, halting_mode="coda_conf", conf_thresh=0.999
+            )
+            self.assertTrue(res_coda["turbo_activated"])
+            self.assertGreaterEqual(res_coda["loops_used"], 2)
 
 
 if __name__ == "__main__":

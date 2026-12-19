@@ -141,7 +141,11 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--max-loops", type=int, default=8)
     p.add_argument("--conf-thresh", type=float, default=0.90)
-    p.add_argument("--out-dir", type=str, default="runs/m3_auto_turbo_qwen05b_ja")
+    p.add_argument("--halt-thresh", type=float, default=0.50)
+    p.add_argument("--load-turbo-ckpt", type=str, default="")
+    p.add_argument("--save-ckpt", action="store_true", default=True)
+    p.add_argument("--no-save-ckpt", dest="save_ckpt", action="store_false")
+    p.add_argument("--out-dir", type=str, default="runs/m3_auto_turbo_v3_qwen05b_ja")
     args = p.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -186,48 +190,58 @@ def main() -> None:
     auto_turbo = AutoTurboLM(turbo, router_bottleneck=64).to(device)
 
     # =========================================================================
-    # Stage A: Train Zero-Forgetting Turbo Core (identical proven M2 recipe)
+    # Stage A: Train (or load) Zero-Forgetting Turbo Core
     # =========================================================================
-    print(f"\n=== Stage A: Training Zero-Forgetting Turbo Core ({args.max_steps} steps) ===", flush=True)
-    turbo_params = [p_ for p_ in turbo.parameters() if p_.requires_grad]
-    opt = torch.optim.AdamW(turbo_params, lr=args.lr, weight_decay=0.01)
-    rng = random.Random(args.seed * 100 + 7)
-    loop_rng = random.Random(args.seed * 100 + 99)
-    t0 = time.perf_counter()
+    if args.load_turbo_ckpt:
+        ckpt_path_in = Path(args.load_turbo_ckpt)
+        print(f"\n=== Stage A: Loading saved TurboCore checkpoint from {ckpt_path_in} ===", flush=True)
+        raw_ckpt = torch.load(ckpt_path_in, map_location=device, weights_only=True)
+        # Filter out halting_gate.* so the new step-invariant halting gate is trained cleanly from scratch
+        filtered = {k: v for k, v in raw_ckpt.items() if not k.startswith("halting_gate.")}
+        missing, unexpected = auto_turbo.load_state_dict(filtered, strict=False)
+        loaded_turbo_keys = [k for k in filtered if "lora_" in k or "turbo_adapter" in k]
+        print(f"Loaded {len(filtered)} tensors ({len(loaded_turbo_keys)} turbo/LoRA); unexpected={len(unexpected)}", flush=True)
+    else:
+        print(f"\n=== Stage A: Training Zero-Forgetting Turbo Core ({args.max_steps} steps) ===", flush=True)
+        turbo_params = [p_ for p_ in turbo.parameters() if p_.requires_grad]
+        opt = torch.optim.AdamW(turbo_params, lr=args.lr, weight_decay=0.01)
+        rng = random.Random(args.seed * 100 + 7)
+        loop_rng = random.Random(args.seed * 100 + 99)
+        t0 = time.perf_counter()
 
-    for step in range(1, args.max_steps + 1):
-        turbo.train()
-        if step <= args.max_steps // 4:
-            depths, lmin, lmax = [1], 2, 3
-        elif step <= args.max_steps // 2:
-            depths, lmin, lmax = [1, 2], 3, 5
-        else:
-            depths, lmin, lmax = [1, 2, 3], 4, 6
+        for step in range(1, args.max_steps + 1):
+            turbo.train()
+            if step <= args.max_steps // 4:
+                depths, lmin, lmax = [1], 2, 3
+            elif step <= args.max_steps // 2:
+                depths, lmin, lmax = [1, 2], 3, 5
+            else:
+                depths, lmin, lmax = [1, 2, 3], 4, 6
 
-        t_loop = loop_rng.randint(lmin, lmax)
-        exs = []
-        while len(exs) < args.batch_size:
-            ex = _sample_pointer_example(rng, depth=rng.choice(depths), num_nodes=16, num_distractor_chains=2)
-            if ex is not None and ex.canonical_hash not in eval_hashes:
-                exs.append(ex)
+            t_loop = loop_rng.randint(lmin, lmax)
+            exs = []
+            while len(exs) < args.batch_size:
+                ex = _sample_pointer_example(rng, depth=rng.choice(depths), num_nodes=16, num_distractor_chains=2)
+                if ex is not None and ex.canonical_hash not in eval_hashes:
+                    exs.append(ex)
 
-        n_turbo = t_loop - 1
-        x, am, pos, y, _, st = encode_direct_batch(exs, names, name_tok_ids, tokenizer, "ja", max_turbo_steps=n_turbo)
-        x, am, pos, y, st = x.to(device), am.to(device), pos.to(device), y.to(device), st.to(device)
-        bi = torch.arange(x.size(0), device=device)
+            n_turbo = t_loop - 1
+            x, am, pos, y, _, st = encode_direct_batch(exs, names, name_tok_ids, tokenizer, "ja", max_turbo_steps=n_turbo)
+            x, am, pos, y, st = x.to(device), am.to(device), pos.to(device), y.to(device), st.to(device)
+            bi = torch.arange(x.size(0), device=device)
 
-        opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            out = turbo(x, attention_mask=am, num_loops=t_loop, return_all_steps=True)
-            floss = F.cross_entropy(out["logits"][bi, pos], y)
-            sloss = sum(F.cross_entropy(out["all_logits"][t][bi, pos], st[:, t - 1]) for t in range(1, t_loop)) / n_turbo
-            loss = 0.5 * floss + 0.5 * sloss
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(turbo_params, 1.0)
-        opt.step()
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                out = turbo(x, attention_mask=am, num_loops=t_loop, return_all_steps=True)
+                floss = F.cross_entropy(out["logits"][bi, pos], y)
+                sloss = sum(F.cross_entropy(out["all_logits"][t][bi, pos], st[:, t - 1]) for t in range(1, t_loop)) / n_turbo
+                loss = 0.5 * floss + 0.5 * sloss
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(turbo_params, 1.0)
+            opt.step()
 
-        if step % 200 == 0:
-            print(f"[TurboCore] step {step:3d}/{args.max_steps} D={depths} loss={loss.item():.4f} ({time.perf_counter()-t0:.1f}s)", flush=True)
+            if step % 200 == 0:
+                print(f"[TurboCore] step {step:3d}/{args.max_steps} D={depths} loss={loss.item():.4f} ({time.perf_counter()-t0:.1f}s)", flush=True)
 
     # =========================================================================
     # Stage B: Train Tiny Pass-0 Entry Router (~57K params) on frozen h_0
@@ -269,9 +283,61 @@ def main() -> None:
         print(f"[EntryRouter] 200 epochs done: loss={r_loss.item():.5f} train_acc={(tr_preds == Y_train).float().mean().item():.4f}", flush=True)
 
     # =========================================================================
+    # Stage B2: Train Step-Invariant h_t-only Halting Gate (balanced T=3, 4 ONLY!)
+    # =========================================================================
+    halt_params_n = sum(p_.numel() for p_ in auto_turbo.halting_gate.parameters())
+    print(f"\n=== Stage B2: Training Step-Invariant h_t-only Halting Gate ({halt_params_n:,} params, balanced T=3,4) ===", flush=True)
+    halt_exs = generate_pointer_split(240, [1, 2, 3], args.seed * 10 + 11, num_nodes=16, exclude_hashes=eval_hashes)
+    ht_list, hy_list = [], []
+    for ex in halt_exs:
+        txt = format_direct_prompt(ex, names, "ja")
+        enc = tokenizer(txt, return_tensors="pt").to(device)
+        # num_loops=5 -> returns 4 turbo passes t=1..4 (total loops T=2..5)
+        traj = auto_turbo.extract_turbo_trajectory(enc["input_ids"], enc["attention_mask"], num_loops=5)
+        # Train STRICTLY on balanced steps t_idx in (2, 3) (T=3, 4), where BOTH
+        # converged (y=1) and still-hopping (y=0) examples exist!
+        for t_idx in (2, 3):
+            h_t_q, _ = traj[t_idx - 1]
+            ht_list.append(h_t_q)
+            hy_list.append(1.0 if t_idx >= ex.depth + 1 else 0.0)
+
+    HT_train = torch.cat(ht_list, dim=0).to(device)
+    HY_train = torch.tensor(hy_list, dtype=torch.float32, device=device)
+
+    h_opt = torch.optim.AdamW(auto_turbo.halting_gate.parameters(), lr=2e-3, weight_decay=0.1)
+    for ep in range(1, 201):
+        auto_turbo.halting_gate.train()
+        h_opt.zero_grad(set_to_none=True)
+        h_logits = auto_turbo.halting_gate(HT_train)
+        h_loss = F.binary_cross_entropy_with_logits(h_logits, HY_train)
+        h_loss.backward()
+        h_opt.step()
+    auto_turbo.eval()
+    with torch.no_grad():
+        h_preds = (torch.sigmoid(auto_turbo.halting_gate(HT_train)) >= 0.5).float()
+        print(
+            f"[HaltingGate] 200 epochs done ({len(hy_list)} balanced steps, pos_rate={HY_train.mean().item():.3f}): "
+            f"loss={h_loss.item():.5f} train_acc={(h_preds == HY_train).float().mean().item():.4f}",
+            flush=True,
+        )
+
+    # Save adapter / router / halting weights for fast threshold sweeps without retraining
+    out_dir = Path(args.out_dir) / f"seed_{args.seed}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.save_ckpt:
+        ckpt_state = {
+            k: v.detach().cpu()
+            for k, v in auto_turbo.state_dict().items()
+            if ("lora_" in k or "turbo_adapter" in k or "entry_router" in k or "halting_gate" in k)
+        }
+        ckpt_path = out_dir / "auto_turbo_adapters.pt"
+        torch.save(ckpt_state, ckpt_path)
+        print(f"Saved adapter/router/halting checkpoint to {ckpt_path} ({len(ckpt_state)} tensors)", flush=True)
+
+    # =========================================================================
     # Stage C: Full Mixed-Workload Evaluation (Real batch_size=1 + Latency!)
     # =========================================================================
-    print("\n=== Stage C: Mixed-Workload Auto-Turbo Evaluation ===", flush=True)
+    print("\n=== Stage C: Mixed-Workload Auto-Turbo v2 Evaluation ===", flush=True)
 
     # 1. Unseen General Japanese (Normal + Hard Negatives)
     gen_normal_stats = {"n": len(EVAL_GENERAL_NORMAL), "fp_turbo": 0, "lat_ms": [], "p_turbo": []}
@@ -280,7 +346,10 @@ def main() -> None:
     # Warmup
     for txt in EVAL_GENERAL_NORMAL[:3]:
         enc = tokenizer(txt, return_tensors="pt").to(device)
-        _ = auto_turbo.infer_single(enc["input_ids"], enc["attention_mask"], max_loops=args.max_loops, conf_thresh=args.conf_thresh)
+        _ = auto_turbo.infer_single(
+            enc["input_ids"], enc["attention_mask"], max_loops=args.max_loops,
+            halting_mode="latent_gate", halt_thresh=args.halt_thresh, conf_thresh=args.conf_thresh,
+        )
     if device.type == "cuda":
         torch.cuda.synchronize()
 
@@ -291,7 +360,10 @@ def main() -> None:
         for txt in texts:
             enc = tokenizer(txt, return_tensors="pt").to(device)
             t_q = time.perf_counter()
-            res = auto_turbo.infer_single(enc["input_ids"], enc["attention_mask"], max_loops=args.max_loops, conf_thresh=args.conf_thresh)
+            res = auto_turbo.infer_single(
+                enc["input_ids"], enc["attention_mask"], max_loops=args.max_loops,
+                halting_mode="latent_gate", halt_thresh=args.halt_thresh, conf_thresh=args.conf_thresh,
+            )
             if device.type == "cuda":
                 torch.cuda.synchronize()
             stats["lat_ms"].append((time.perf_counter() - t_q) * 1000.0)
@@ -307,21 +379,27 @@ def main() -> None:
     auto_ppl_fp = 0
     def auto_ppl_fn(x, am):
         nonlocal auto_ppl_fp
-        res = auto_turbo.infer_single(x, am, max_loops=args.max_loops, conf_thresh=args.conf_thresh)
+        res = auto_turbo.infer_single(
+            x, am, max_loops=args.max_loops,
+            halting_mode="latent_gate", halt_thresh=args.halt_thresh, conf_thresh=args.conf_thresh,
+        )
         auto_ppl_fp += int(res["turbo_activated"])
         return res["logits"]
     auto_gen_ppl = compute_general_ppl(auto_ppl_fn, tokenizer, GENERAL_JA_TEXTS, device)
     print(f"  Auto-Turbo General JA PPL: {auto_gen_ppl:.4f} (base={base_ppl:.4f}, delta={auto_gen_ppl-base_ppl:+.4f}, turbo_triggers={auto_ppl_fp}/{len(GENERAL_JA_TEXTS)})", flush=True)
 
-    # 3. Reasoning ID (D=1..3), OOD (D=4..6), and Unseen Paraphrase
+    # 3. Reasoning ID (D=1..3), OOD (D=4..6), and Unseen Paraphrase:
+    #    Compare latent_gate (v2, Coda once) vs coda_conf (v1, Coda every step) vs fixed_T6
     def eval_reasoning_split(split_name: str, exs, prompt_fn):
-        cor_auto = cor_fixed6 = activated = 0
-        loops_all = []
-        lat_auto = []
-        lat_fixed6 = []
-        by_d_cor: dict[int, int] = {}
+        cor_v2 = cor_v1 = cor_fixed6 = activated = 0
+        loops_v2, loops_v1 = [], []
+        lat_v2, lat_v1, lat_fixed6 = [], [], []
+        by_d_cor_v2: dict[int, int] = {}
+        by_d_cor_v1: dict[int, int] = {}
+        by_d_cor_f6: dict[int, int] = {}
         by_d_tot: dict[int, int] = {}
-        by_d_loops: dict[int, list[int]] = {}
+        by_d_loops_v2: dict[int, list[int]] = {}
+        by_d_loops_v1: dict[int, list[int]] = {}
 
         for ex in exs:
             txt = prompt_fn(ex, names)
@@ -329,21 +407,32 @@ def main() -> None:
             q_idx = enc["input_ids"].size(1) - 1
             target_id = name_tok_ids[ex.sink]
 
-            # Auto-Turbo
+            # Auto-Turbo v2 (latent_gate — Coda ONCE)
             t_q = time.perf_counter()
-            res = auto_turbo.infer_single(enc["input_ids"], enc["attention_mask"], max_loops=args.max_loops, conf_thresh=args.conf_thresh)
+            res_v2 = auto_turbo.infer_single(
+                enc["input_ids"], enc["attention_mask"], max_loops=args.max_loops,
+                halting_mode="latent_gate", halt_thresh=args.halt_thresh, conf_thresh=args.conf_thresh,
+            )
             if device.type == "cuda":
                 torch.cuda.synchronize()
-            lat_auto.append((time.perf_counter() - t_q) * 1000.0)
+            lat_v2.append((time.perf_counter() - t_q) * 1000.0)
+            ok_v2 = int(int(res_v2["logits"][0, q_idx].argmax().item()) == target_id)
+            cor_v2 += ok_v2
+            activated += int(res_v2["turbo_activated"])
+            loops_v2.append(res_v2["loops_used"])
 
-            pred = int(res["logits"][0, q_idx].argmax().item())
-            ok = int(pred == target_id)
-            cor_auto += ok
-            activated += int(res["turbo_activated"])
-            loops_all.append(res["loops_used"])
-            by_d_tot[ex.depth] = by_d_tot.get(ex.depth, 0) + 1
-            by_d_cor[ex.depth] = by_d_cor.get(ex.depth, 0) + ok
-            by_d_loops.setdefault(ex.depth, []).append(res["loops_used"])
+            # Auto-Turbo v1 (coda_conf — Coda EVERY step)
+            t_v1 = time.perf_counter()
+            res_v1 = auto_turbo.infer_single(
+                enc["input_ids"], enc["attention_mask"], max_loops=args.max_loops,
+                halting_mode="coda_conf", halt_thresh=args.halt_thresh, conf_thresh=args.conf_thresh,
+            )
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            lat_v1.append((time.perf_counter() - t_v1) * 1000.0)
+            ok_v1 = int(int(res_v1["logits"][0, q_idx].argmax().item()) == target_id)
+            cor_v1 += ok_v1
+            loops_v1.append(res_v1["loops_used"])
 
             # Fixed T=6 comparison
             t_f = time.perf_counter()
@@ -352,26 +441,42 @@ def main() -> None:
             if device.type == "cuda":
                 torch.cuda.synchronize()
             lat_fixed6.append((time.perf_counter() - t_f) * 1000.0)
-            cor_fixed6 += int(int(f_out["logits"][0, q_idx].argmax().item()) == target_id)
+            ok_f6 = int(int(f_out["logits"][0, q_idx].argmax().item()) == target_id)
+            cor_fixed6 += ok_f6
+
+            by_d_tot[ex.depth] = by_d_tot.get(ex.depth, 0) + 1
+            by_d_cor_v2[ex.depth] = by_d_cor_v2.get(ex.depth, 0) + ok_v2
+            by_d_cor_v1[ex.depth] = by_d_cor_v1.get(ex.depth, 0) + ok_v1
+            by_d_cor_f6[ex.depth] = by_d_cor_f6.get(ex.depth, 0) + ok_f6
+            by_d_loops_v2.setdefault(ex.depth, []).append(res_v2["loops_used"])
+            by_d_loops_v1.setdefault(ex.depth, []).append(res_v1["loops_used"])
 
         n = len(exs)
         out = {
             "n": n,
             "turbo_recall": round(activated / n, 4),
-            "auto_acc": round(cor_auto / n, 4),
+            "v2_latent_gate_acc": round(cor_v2 / n, 4),
+            "v1_coda_conf_acc": round(cor_v1 / n, 4),
             "fixed_T6_acc": round(cor_fixed6 / n, 4),
-            "mean_loops": round(sum(loops_all) / n, 2),
-            "mean_lat_auto_ms": round(sum(lat_auto) / n, 2),
-            "mean_lat_fixed6_ms": round(sum(lat_fixed6) / n, 2),
-            "acc_by_depth": {str(d): round(by_d_cor[d] / by_d_tot[d], 4) for d in sorted(by_d_tot)},
-            "mean_loops_by_depth": {str(d): round(sum(v) / len(v), 2) for d, v in sorted(by_d_loops.items())},
+            "v2_mean_loops": round(sum(loops_v2) / n, 2),
+            "v1_mean_loops": round(sum(loops_v1) / n, 2),
+            "v2_mean_lat_ms": round(sum(lat_v2) / n, 2),
+            "v1_mean_lat_ms": round(sum(lat_v1) / n, 2),
+            "fixed6_mean_lat_ms": round(sum(lat_fixed6) / n, 2),
+            "v2_acc_by_depth": {str(d): round(by_d_cor_v2[d] / by_d_tot[d], 4) for d in sorted(by_d_tot)},
+            "v1_acc_by_depth": {str(d): round(by_d_cor_v1[d] / by_d_tot[d], 4) for d in sorted(by_d_tot)},
+            "fixed6_acc_by_depth": {str(d): round(by_d_cor_f6[d] / by_d_tot[d], 4) for d in sorted(by_d_tot)},
+            "v2_mean_loops_by_depth": {str(d): round(sum(v) / len(v), 2) for d, v in sorted(by_d_loops_v2.items())},
+            "v1_mean_loops_by_depth": {str(d): round(sum(v) / len(v), 2) for d, v in sorted(by_d_loops_v1.items())},
         }
         print(
-            f"  {split_name:18s}: recall={out['turbo_recall']:.3f} | auto_acc={out['auto_acc']:.4f} (fixed_T6={out['fixed_T6_acc']:.4f}) "
-            f"| mean_T={out['mean_loops']:.2f} {out['mean_loops_by_depth']} "
-            f"| lat={out['mean_lat_auto_ms']:.1f}ms (vs T=6 {out['mean_lat_fixed6_ms']:.1f}ms)",
+            f"  {split_name:18s}: recall={out['turbo_recall']:.3f} | "
+            f"v2_acc={out['v2_latent_gate_acc']:.4f} (T={out['v2_mean_loops']:.2f}, {out['v2_mean_lat_ms']:.1f}ms) | "
+            f"v1_acc={out['v1_coda_conf_acc']:.4f} (T={out['v1_mean_loops']:.2f}, {out['v1_mean_lat_ms']:.1f}ms) | "
+            f"T6={out['fixed_T6_acc']:.4f} ({out['fixed6_mean_lat_ms']:.1f}ms)",
             flush=True,
         )
+        print(f"    v2 loops/depth: {out['v2_mean_loops_by_depth']} | acc/depth: {out['v2_acc_by_depth']}", flush=True)
         return out
 
     id_res = eval_reasoning_split("reasoning_id_1_3", val_ex, lambda e, ns: format_direct_prompt(e, ns, "ja"))
@@ -380,18 +485,46 @@ def main() -> None:
 
     # 4. Mixed 50% General + 50% Reasoning (ID+OOD) Average Latency
     mean_gen_lat = (sum(gen_normal_stats["lat_ms"]) + sum(gen_hard_stats["lat_ms"])) / (gen_normal_stats["n"] + gen_hard_stats["n"])
-    mean_reason_lat_auto = 0.5 * (id_res["mean_lat_auto_ms"] + ood_res["mean_lat_auto_ms"])
-    mean_reason_lat_fixed6 = 0.5 * (id_res["mean_lat_fixed6_ms"] + ood_res["mean_lat_fixed6_ms"])
-    mixed_auto_ms = round(0.5 * mean_gen_lat + 0.5 * mean_reason_lat_auto, 2)
+    mean_reason_lat_v2 = 0.5 * (id_res["v2_mean_lat_ms"] + ood_res["v2_mean_lat_ms"])
+    mean_reason_lat_v1 = 0.5 * (id_res["v1_mean_lat_ms"] + ood_res["v1_mean_lat_ms"])
+    mean_reason_lat_fixed6 = 0.5 * (id_res["fixed6_mean_lat_ms"] + ood_res["fixed6_mean_lat_ms"])
+    mixed_v2_ms = round(0.5 * mean_gen_lat + 0.5 * mean_reason_lat_v2, 2)
+    mixed_v1_ms = round(0.5 * mean_gen_lat + 0.5 * mean_reason_lat_v1, 2)
     mixed_fixed6_ms = round(mean_reason_lat_fixed6, 2)
-    print(f"\n  Mixed 50/50 Workload Latency: Auto-Turbo={mixed_auto_ms} ms/q vs Fixed T=6={mixed_fixed6_ms} ms/q (speedup {mixed_fixed6_ms/mixed_auto_ms:.2f}x)", flush=True)
+    print(
+        f"\n  Mixed 50/50 Workload Latency: v2(latent_gate)={mixed_v2_ms} ms/q | "
+        f"v1(coda_conf)={mixed_v1_ms} ms/q | Fixed T=6={mixed_fixed6_ms} ms/q "
+        f"(v2 speedup vs T=6: {mixed_fixed6_ms/mixed_v2_ms:.2f}x, vs v1: {mixed_v1_ms/mixed_v2_ms:.2f}x)",
+        flush=True,
+    )
 
-    out_dir = Path(args.out_dir) / f"seed_{args.seed}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # 5. Transparent halt_thresh diagnostic sweep (report only, no OOD tuning!)
+    print("\n=== Diagnostic halt_thresh Sweep (Report Only) ===", flush=True)
+    thresh_sweep = {}
+    for th in [0.45, 0.50, 0.60, 0.70]:
+        row = {}
+        for s_name, exs in [("id", val_ex), ("ood", ood_ex)]:
+            cor = 0
+            ls = []
+            for ex in exs:
+                txt = format_direct_prompt(ex, names, "ja")
+                enc = tokenizer(txt, return_tensors="pt").to(device)
+                q_idx = enc["input_ids"].size(1) - 1
+                res = auto_turbo.infer_single(
+                    enc["input_ids"], enc["attention_mask"], max_loops=args.max_loops,
+                    halting_mode="latent_gate", halt_thresh=th,
+                )
+                cor += int(int(res["logits"][0, q_idx].argmax().item()) == name_tok_ids[ex.sink])
+                ls.append(res["loops_used"])
+            row[s_name] = {"acc": round(cor / len(exs), 4), "mean_T": round(sum(ls) / len(ls), 2)}
+        thresh_sweep[str(th)] = row
+        print(f"  halt_thresh={th:.2f} | ID: acc={row['id']['acc']:.4f} T={row['id']['mean_T']:.2f} | OOD: acc={row['ood']['acc']:.4f} T={row['ood']['mean_T']:.2f}", flush=True)
+
     summary = {
         "args": vars(args),
         "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU",
         "router_params": router_params_n,
+        "halting_gate_params": halt_params_n,
         "base_general_ppl": base_ppl,
         "auto_turbo_general_ppl": auto_gen_ppl,
         "auto_turbo_general_ppl_delta": round(auto_gen_ppl - base_ppl, 4),
@@ -400,11 +533,16 @@ def main() -> None:
         "reasoning_id": id_res,
         "reasoning_ood": ood_res,
         "reasoning_paraphrase": para_res,
-        "mixed_50_50_latency_ms": {"auto_turbo": mixed_auto_ms, "fixed_T6": mixed_fixed6_ms},
+        "mixed_50_50_latency_ms": {
+            "v2_latent_gate": mixed_v2_ms,
+            "v1_coda_conf": mixed_v1_ms,
+            "fixed_T6": mixed_fixed6_ms,
+        },
+        "halt_thresh_sweep": thresh_sweep,
     }
     sp = out_dir / "summary.json"
     sp.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"\nSaved Milestone 3 Auto-Turbo results to {sp}", flush=True)
+    print(f"\nSaved Milestone 3 Auto-Turbo v3 results to {sp}", flush=True)
 
 
 if __name__ == "__main__":
