@@ -124,6 +124,48 @@ class TestAutoTurboLM(unittest.TestCase):
             self.assertEqual(res_on["generated_ids"], ref_gen)
             self.assertEqual(res_on["n_tokens"], ref_n)
 
+    def test_adaptive_mode_warp_routes_off_k1_k2_cleanly(self):
+        torch.manual_seed(11)
+        base, auto_turbo = self._make_auto_turbo()
+        x = torch.randint(1, 128, (1, 10))
+
+        with torch.no_grad():
+            with auto_turbo.turbo_lm._adapter_off():
+                ref_logits = base(input_ids=x, use_cache=False).logits[:, -1, :].clone()
+
+            # Perturb LoRA + turbo weights strongly
+            for _, p in auto_turbo.turbo_lm.named_parameters():
+                if p.requires_grad:
+                    p.fill_(0.2)
+
+            auto_turbo.mode_router.fc2.weight.zero_()
+
+            # Mode 0 (OFF, T=1): bitwise 0.0 match to unmodified base
+            auto_turbo.mode_router.fc2.bias.copy_(torch.tensor([10.0, -10.0, -10.0]))
+            res0 = auto_turbo.generate_adaptive_mode_warp(x, eos_token_id=9999, mode_loops=(1, 2, 3), mode_max_tokens=(3, 6, 6), use_cache=True)
+            self.assertEqual(res0["mode_id"], 0)
+            self.assertEqual(res0["loops_used"], 1)
+            self.assertEqual(res0["n_tokens"], 3)
+            self.assertEqual((ref_logits - res0["first_logits"]).abs().max().item(), 0.0)
+
+            # Mode 1 (K=1, T=2): matches generate_warp(num_loops=2, use_cache=False)
+            auto_turbo.mode_router.fc2.bias.copy_(torch.tensor([-10.0, 10.0, -10.0]))
+            ref1, ref1_n = auto_turbo.turbo_lm.generate_warp(x, eos_token_id=9999, num_loops=2, max_new_tokens=6, use_cache=False)
+            res1 = auto_turbo.generate_adaptive_mode_warp(x, eos_token_id=9999, mode_loops=(1, 2, 3), mode_max_tokens=(3, 6, 6), use_cache=True)
+            self.assertEqual(res1["mode_id"], 1)
+            self.assertEqual(res1["loops_used"], 2)
+            self.assertEqual(res1["generated_ids"], ref1)
+            self.assertEqual(res1["n_tokens"], ref1_n)
+
+            # Mode 2 (K=2, T=3): matches generate_warp(num_loops=3, use_cache=False)
+            auto_turbo.mode_router.fc2.bias.copy_(torch.tensor([-10.0, -10.0, 10.0]))
+            ref2, ref2_n = auto_turbo.turbo_lm.generate_warp(x, eos_token_id=9999, num_loops=3, max_new_tokens=6, use_cache=False)
+            res2 = auto_turbo.generate_adaptive_mode_warp(x, eos_token_id=9999, mode_loops=(1, 2, 3), mode_max_tokens=(3, 6, 6), use_cache=True)
+            self.assertEqual(res2["mode_id"], 2)
+            self.assertEqual(res2["loops_used"], 3)
+            self.assertEqual(res2["generated_ids"], ref2)
+            self.assertEqual(res2["n_tokens"], ref2_n)
+
 
 if __name__ == "__main__":
     unittest.main()

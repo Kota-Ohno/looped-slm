@@ -307,6 +307,41 @@ Per-seed `EXT3 (D=17..20)`: `s=42: 92.5% (e=3)`, `s=123: 86.3% (e=11)`, `s=456: 
 - **General JA PPL (8 texts)**: **`15.4264 (+0.0000)`**, **`0/8` FP**.
 - **Unseen Paraphrase Recall**: **`100.0%`** on all 3 templates (ID and OOD).
 
+---
+
+## Milestone 9 — Adaptive Multi-Mode Auto-Warp (`OFF / K=1 / K=2` in ONE Model) (ACHIEVED — 2026-12-20)
+
+### Architecture (`src/looped_slm/auto_turbo.py` — `TurboModeRouter`, `generate_adaptive_mode_warp()`)
+- ONE `Qwen/Qwen2.5-0.5B-Instruct` + `ZeroForgettingTurboLM` + **ONE `58,499`-param Pass-0 `TurboModeRouter`** trained jointly (`1600` steps: odd = Pointer `K=2, T=3` with M8 multi-template + `fill_distractors=0.5` + `eos_w=0.35`; even = Stateful Arithmetic `K=1, T=2` with `eos_w=0.50`).
+- Per-query routing strictly from frozen Pass-0 `h_0`:
+  - **Mode 0**: General JA → `T=1` (unmodified base, bitwise `0.000000` diff, `+0.0000` PPL)
+  - **Mode 1**: Stateful Arithmetic → `K=1, T=2` (1-hop step-by-step)
+  - **Mode 2**: Pointer Chasing → `K=2, T=3` (2-hop compressed jump)
+
+### Verified Results (`runs/m9_adaptive_mode_qwen05b_ja/seed_42/summary.json`)
+- **3-Class Mode Routing Accuracy**: **`1,294 / 1,294` (`100.00%` — 0 routing errors!)** across ALL unseen sets:
+  - General JA: **`46/46` → Mode 0** (`normal 12`, `ptr_hard 12`, `route_hard 6`, `template_hard 6`, `arith_hard 10`), `27.6 ms` avg.
+  - General JA PPL (8 texts): **`15.4264 (+0.0000)`**, **`0/8` non-Mode-0**, `T=1` max diff **`0.000000`**.
+  - Pointer `D=1..20`: **`400/400` → Mode 2**.
+  - 3 Unseen Paraphrases (`id_1_4` + `ood_5_8`): **`480/480` → Mode 2**.
+  - Stateful Arithmetic (`a_id` + `a_ood` + `a_ext`): **`360/360` → Mode 1**.
+
+| Workload | Metric | M6/M8 Reference | **M9 Unified Model** | Routing | Latency (`ms/q`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| General JA (46) | FP / PPL Δ | 0/36, `+0.0000` | **`0/46`, `+0.0000`** | `46/46` M0 | `27.6 ms` |
+| Arith `ID (D=2..5)` | Acc | 100.0% (CoT) / 98.3% (M6 v3) | **`100.0%`** (`8.0t`) | `100%` M1 | `257.4 ms` |
+| Arith **`OOD (D=6..9)`** | Acc | 97.5% (CoT) / 25.8% (M6 MT) | **`99.2%`** (`16.0t`, **beats CoT!**) | `100%` M1 | `554.9 ms` *(1.51× vs CoT)* |
+| Arith **`EXT (D=10..13)`** | Acc | 86.7% (CoT) / 13.3% (M6 MT) | **`89.2%`** (`24.1t`, **beats CoT!**) | `100%` M1 | `804.6 ms` *(1.51× vs CoT)* |
+| Pointer `ID / OOD / EXT1` | Acc | 100.0 / 100.0 / 98.8% (M8) | **`100.0 / 98.8 / 96.3%`** | `100%` M2 | `112 / 197 / 283 ms` |
+| Pointer `EXT2 / EXT3` | Acc | 95.8 / 90.0% (M8) | **`96.3 / 90.0%`** (`e=1, 7`) | `100%` M2 | `369 / 435 ms` |
+| Unseen `para_m5` (ID/OOD) | Acc | 99.6 / 98.3% (M8) | **`96.3 / 96.3%`** | `100%` M2 | — |
+| Unseen `para_prose` (ID/OOD) | Acc | 100.0 / 98.8% (M8) | **`100.0 / 98.8%`** | `100%` M2 | — |
+| Unseen **`para_arrow` (`⇒`)** | Acc (ID/OOD) | 98.8 / 77.9% (M8) | **`98.8 / 93.8%`** (**+15.9 pp OOD!**) | `100%` M2 | — |
+
+- **3-Workload Mixed Mean Latency (48 queries: 16 Gen + 16 Ptr + 16 Arith)**: **`305.6 ms/q`**.
+- **Notable finding**: Joint multi-mode training (`K=1` for Arith + `K=2` for Pointer) eliminated M6 Part B's interference (`OOD Arith 25.8% -> 99.2%`, `EXT 13.3% -> 89.2%`, even beating single-task `full_cot_lora`'s `97.5% / 86.7%`!), while also boosting the unseen `⇒` arrow paraphrase template on OOD from `77.9%` to **`93.8%`**.
+
+
 
 
 
