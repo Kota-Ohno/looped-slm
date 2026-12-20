@@ -114,7 +114,7 @@ def _eval_ast_node(node: ast.AST) -> float:
     raise ValueError(f"Unsupported AST node: {type(node).__name__}")
 
 
-def _safe_eval_arithmetic(expr: str) -> Optional[float]:
+def safe_eval_arithmetic(expr: str) -> Optional[float]:
     expr = expr.strip()
     if not expr or not re.fullmatch(r"[0-9\.\+\-\*/\(\)\s]+", expr):
         return None
@@ -126,6 +126,9 @@ def _safe_eval_arithmetic(expr: str) -> Optional[float]:
     if val != val or val in (float("inf"), float("-inf")):
         return None
     return val
+
+
+_safe_eval_arithmetic = safe_eval_arithmetic
 
 
 def has_arithmetic_error(pred_text: str, tol: float = 1e-3) -> bool:

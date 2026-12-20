@@ -394,6 +394,55 @@ Trained strictly on **`240` English GSM8K train questions** (zero Japanese math!
 - **What worked**: With `beta` unchoked, `turbo_eq_short_t3_beta05` (`7.47M` Core-only params) **matched/beat `eq_short_lora` (`8.80M` All-24L) on both `GSM8K-EN` (`33.6%` vs `33.2%`) and zero-shot `MGSM-JA` (`13.6%` vs `13.2%`)**, beat `base_zero_shot` on `MGSM-JA` by **`+5.2pp` at `4.63×` speedup**, kept general knowledge forgetting at exact **`+0.0000` PPL** (`0.000000` diff when OFF, vs `+1.0254` for `eq_short_lora`), and achieved **`0/80` FP / `98.0%` zero-shot JA recall** with a `58K`-param English-math-only router.
 - **Where the gap remains**: On `GSM8K-EN`, unmodified `base_zero_shot` (`42.8%` at `288.7 tok / 8091 ms`) still beats *all* compressed/GSM8K-SFT arms (`33.2–36.0%`), showing that stripping verbal reasoning down to ~40-token equations trades accuracy (`-9.2pp`) for speed (`5.56×` faster). Furthermore, because `T=3` runs Core 3 times per decoded token, `turbo_eq_short_t3_beta05` is **`1.47×` slower** than `eq_short_lora` (`1455 ms` vs `992 ms`) at equal output length.
 
+---
+
+## Milestone 11 — Causal Ablations, Live AST Calculator Decoding, Format-Robust Router & 3-Seed McNemar Test (COMPLETED — 2026-12-20)
+
+### Motivation & Implementation
+Addresses four reviewer-grade questions from Milestone 10:
+1. **Live AST Calculator Decoding (`src/looped_slm/calc_decode.py`, `tests/test_calc_decode.py`)**: Whenever the model emits `=` before `####`, safely evaluate the expression via AST (`safe_eval_arithmetic`) and inject the exact result tokens into the KV-cache.
+   - **Bug caught by unit test**: Multi-token chunk append (`1 < q_len < kv_len`) with `attention_mask=None` triggered SDPA top-left causal masking (`0.1553` logit mismatch). Fixed by feeding `[eq_token] + val_ids` 1 token at a time (`0.0` exact FP32 diff; **27/27 unit tests PASS**).
+2. **Matched-LR (`lr=2e-4`) Causal Controls**: `eq_short_lora_lr2e4` (All-24L `r=16`, `8.80M`) and `core_eq_short_t1` (Core `[8..16)` `r=32`, `5.87M`, **`T=1` NO LOOP**).
+3. **Format-Robust Bilingual Pass-0 Router**: Added `20` EN + `20` JA raw non-chat encyclopedia sentences (disjoint from `GENERAL_EN_TEXTS`/`GENERAL_JA_TEXTS`) as extra negatives to eliminate the `ppl_en_texts` `3/10` format-mismatch false positive.
+4. **3-Seed Verification (`42, 123, 456`) + Exact Two-Sided Paired McNemar's Test** (`N=750` pooled EN and `750` JA items) comparing `core_eq_short_t1` vs `turbo_t3_beta05`.
+
+### Phase 1 Results (`seed=42`, `runs/m11_rigor_and_calc/results.json`)
+| Arm (`seed=42`, `lr=2e-4`) | Params | Loss | `PPL_EN` (Δ) | `PPL_JA` (Δ) | EN Raw / **+Calc** | EN Calc `arith_err` | JA Raw / **+Calc** | EN Calc `bsz=1` ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `eq_short_lora_lr2e4` (All-24L) | 8.80M | 0.1669 | 12.8212 (**+1.6262**) | 15.2995 (-0.1269) | **36.8%** / **41.2%** | `40 → 1` | 14.4% / **17.2%** | 894 ms *(9.05× vs base)* |
+| `core_eq_short_t1` (Core `T=1`) | 5.87M | 0.1766 | 10.6106 (-0.5844) | 15.4048 (-0.0216) | 30.4% / 36.4% | `31 → 1` | **14.8%** / 16.4% | 876 ms |
+| `turbo_t2_beta07` (Core `T=2`) | 7.47M | 0.2089 | **11.1950 (+0.0000)** | **15.4264 (+0.0000)** | 31.6% / 34.0% | `46 → 3` | 12.8% / 13.6% | 1568 ms |
+| `turbo_t3_beta05` (Core `T=3`) | 7.47M | 0.2086 | **11.1950 (+0.0000)** | **15.4264 (+0.0000)** | 33.6% / 36.0% | `52 → 0` | 13.6% / 14.4% | 1662 ms |
+
+*(Note: `eq_short_lora_lr2e4 +calc` reached `41.2%` EN at `894 ms` vs `base_zero_shot` `42.8%` at `8091 ms`, and `17.2%` JA at `843 ms` vs `base_zero_shot` `8.4%` at `6309 ms` — at the cost of `PPL_EN +1.6262`.)*
+
+### Phase 2 — 3-Seed Verification (`42, 123, 456`) & Pooled McNemar (`N=750`)
+- All 3 `turbo_t3_beta05` seeds achieved **`T=1 max_logit_diff = 0.000000`**, **`PPL_EN = 11.1950 (+0.0000)`**, **`PPL_JA = 15.4264 (+0.0000)`**, and `tanh(β) ≈ 0.424–0.426`.
+- Per-seed losses: `core_t1` `0.1766 / 0.1952 / 0.1790` vs `turbo_t3` `0.2086 / 0.2232 / 0.2096`.
+- Per-seed `PPL_EN` for `core_t1`: `10.6106 (-0.5844) / 10.5679 (-0.6271) / 10.7034 (-0.4916)`.
+
+| Metric | `core_eq_short_t1` (`T=1`, 3-seed) | `turbo_t3_beta05` (`T=3`, 3-seed) | Diff (Turbo − Core) | Pooled McNemar (`b, c`, `N=750`) | Exact Two-Sided `p` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `GSM8K-EN` Raw | 31.2 ± 0.7% *(30.4 / 31.6 / 31.6)* | 32.5 ± 1.8% *(33.6 / 30.4 / 33.6)* | +1.33 pp | `b=80, c=70` | `0.4626` (n.s.) |
+| **`GSM8K-EN` +Calc** | **38.9 ± 2.6%** *(36.4 / 38.8 / 41.6)* | 35.5 ± 1.3% *(36.0 / 34.0 / 36.4)* | **-3.47 pp** | `b=47, c=73` | **`0.0221` (sig. Core T=1!)** |
+| `MGSM-JA` Raw | 12.9 ± 1.8% *(14.8 / 11.2 / 12.8)* | 13.3 ± 0.5% *(13.6 / 13.6 / 12.8)* | +0.40 pp | `b=50, c=47` | `0.8392` (n.s.) |
+| `MGSM-JA` +Calc | 14.3 ± 1.9% *(16.4 / 12.8 / 13.6)* | 14.0 ± 0.4% *(14.4 / 14.0 / 13.6)* | -0.27 pp | `b=52, c=54` | `0.9227` (n.s.) |
+
+### Format-Robust Bilingual Pass-0 Router (`58,369` params, English GSM8K Train ONLY)
+- `gen_en_normal`: **`0/30` (`0.0%` FP)** | `gen_en_hard_neg`: **`0/10` (`0.0%` FP)**
+- `gen_ja_normal`: **`0/30` (`0.0%` FP)** | `gen_ja_hard_neg`: **`0/10` (`0.0%` FP)**
+- `ppl_en_texts` (raw non-chat): **`0/10` (`0.0%` FP, fixed from `3/10`!)** | `ppl_ja_texts`: **`0/8` (`0.0%` FP)**
+- **Total negatives FP: `0/98` (`0.0%`)**
+- `gsm8k_en_test`: **`250/250` (`100.0%` recall)** | Unseen **`mgsm_ja_test_zeroshot`: `244/250` (`97.6%` recall, `mean_p=0.963`)**
+
+### Key Scientific Takeaway (Honest Negative/Nuanced Result)
+- Running 3 seeds + paired McNemar + live calculator overturned the naive single-seed (`s=42`) impression that `T=3` beats `T=1` on real GSM8K:
+  1. In Raw decoding, `turbo_t3` vs `core_t1` is **statistically indistinguishable** (`p=0.463` EN, `p=0.839` JA).
+  2. Once the live AST calculator eliminates arithmetic slips (`0–2` errors left per 250), **`core_t1` (`38.9%`) actually outperforms `turbo_t3` (`35.5%`) significantly on `GSM8K-EN` (`p=0.022`)**, because `turbo_t3`'s `β`-blended residual (`57.5%` frozen Pass-0 state) trained to a higher loss (`0.209–0.223` vs `0.177–0.195`) and left more equation-setup errors (`159.0` vs `151.3` avg).
+  3. **What genuinely generalized from our synthetic work to real math datasets**: (a) equation-only compression + live AST calculator decoding (`41.2%` EN at `9.05×` speedup, `17.2%` JA at `2.05×` acc & `7.48×` speedup for All-24L; `38.9%` EN for Core-only), (b) exact mathematical zero-forgetting (`T=1 diff = 0.000000`, `PPL +0.0000`), and (c) the `58K`-param format-robust bilingual Pass-0 router (**`0/98` FP, `97.6%` zero-shot JA recall**).
+  4. **Where recurrent depth genuinely wins**: structured multi-hop algorithmic tasks (Pointer Chasing `D=1..20`: `90.0%` at 5× depth; Markovian Arithmetic `D=6..13`: `99.2% / 89.2%`) — NOT `0.5B` open-domain GSM8K equation-setup with a frozen Pass-0 backbone.
+
+
 
 
 
