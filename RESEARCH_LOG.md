@@ -271,6 +271,43 @@ Base General JA PPL: **`8.0073`** (`grad_accum=2`, `micro_bs=8`, `max_steps=800`
 2. **Scale drastically suppresses `early_eos`**: On `EXT3 (D=17..20)`, `1.5B turbo_warp2` had only `6` `early_eos` errors and `3` `off_chain_hop` errors out of `80` queries (`88.8%`, **+27.5 pp** over `0.5B` 3-seed mean!), while maintaining exact **`0.000000` bitwise identity (`+0.0000` PPL)**.
 3. **Knowledge destruction shrinks with scale but never hits zero without bypass**: General JA PPL delta of `standard_warp2` improved from `+44.47` (`0.5B`) to `+4.37` (`1.5B`), and `full_cot_lora` from `+7.81` to `+1.63` — still nonzero, proving the structural value of `ZeroForgettingTurboLM` even at `1.5B`.
 
+---
+
+## Milestone 8 — Paraphrase Generalization & Eliminating `early_eos` Instability (`0.5B`, 3 Seeds) (ACHIEVED — 2026-12-20)
+
+### 3 Interventions (`scripts/run_m8_robust_warp_ja.py`, `src/looped_slm/tasks/ja_templates.py`)
+Directly comparable to M5 (`para_m5`: `16.7%`) and M7 (`0.5B` 3-seed `EXT3`: `61.3 ± 23.3%`, exact same 24 JA entities and disjoint `D=1..20` splits, `N=80` each):
+1. **Multi-Template Diversity**: 6 Japanese training templates (`std`, `rule_go`, `setting`, `guide`, `relation`, `list_head`), strictly disjoint from 3 unseen evaluation paraphrase templates (`para_m5`, `para_prose`, `para_arrow`).
+2. **Rule-Density Coverage (0 depth leakage)**: Keep queried depth strictly `ID: D in [1..4]`; set `fill_distractors=True` on 50% of stage-2/3 batches (steps `251..1000`).
+3. **Balanced `<EOS>` Calibration**: `eos_weight=0.35` on both `floss` and `sloss`, plus `CosineAnnealingLR(eta_min=3e-5)` over `1000` steps.
+
+### Verified 3-Seed Results (`runs/m8_robust_warp_qwen05b_ja/summary.json`)
+All 3 seeds (`42, 123, 456`) achieved **`post_train_t1_max_logit_diff = 0.000000`** and **`general_ppl = 15.4264 (+0.0000)`**.
+
+#### A. Standard Template (`D=1..20`, 3-Seed Mean ± Std vs M7 Baseline)
+| Bucket | M7 `turbo_warp2` | **M8 Robust `turbo_warp2`** | Gain | `early_eos` (M7 → M8) | `off_chain` (M7 → M8) | M8 Lat (`ms/q`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `id_1_4` (`D=1..4`) | 99.6 ± 0.6% | **100.0 ± 0.0%** | +0.4 pp | 0.0 → **0.0** | 0.3 → **0.0** | 100.4 ms |
+| `ood_5_8` (`D=5..8`) | 90.8 ± 4.1% | **100.0 ± 0.0%** | **+9.2 pp** | 3.7 → **0.0** | 3.7 → **0.0** | 217.9 ms |
+| `ext1_9_12` (`D=9..12`) | 78.8 ± 12.4% | **98.8 ± 1.0%** | **+20.0 pp** | 9.0 → **0.7** | 7.7 → **0.3** | 275.3 ms |
+| `ext2_13_16` (`D=13..16`) | 66.7 ± 19.3% | **95.8 ± 3.3%** | **+29.1 pp** | 13.3 → **1.7** | 13.0 → **1.7** | 313.7 ms |
+| **`ext3_17_20` (`D=17..20`)** | 61.3 ± 23.3% | **90.0 ± 2.7%** | **+28.7 pp** *(std 8.6× smaller!)* | 21.3 → **6.3** | 9.3 → **1.7** | 397.3 ms |
+
+Per-seed `EXT3 (D=17..20)`: `s=42: 92.5% (e=3)`, `s=123: 86.3% (e=11)`, `s=456: 91.2% (e=5)`.
+
+#### B. 3 Strictly Unseen Paraphrase Templates (3-Seed Mean ± Std)
+| Unseen Template | M5 Baseline | **M8 ID (`D=1..4`)** | **M8 OOD (`D=5..8`)** | Part B Router Recall (`s=42`) |
+| --- | ---: | ---: | ---: | ---: |
+| `para_m5` (`条件：…道のり：`) | 16.7% | **99.6 ± 0.6%** | **98.3 ± 1.6%** | **100.0% / 100.0%** |
+| `para_prose` (`手順：…順番：`) | — | **100.0 ± 0.0%** | **98.8 ± 1.0%** | **100.0% / 100.0%** |
+| `para_arrow` (`対応：…⇒…結果の道：`) | — | **98.8 ± 0.0%** | **77.9 ± 4.6%** | **100.0% / 100.0%** |
+
+#### C. Integrated `AutoTurboLM` Entry Router (`Part B`, `seed=42`)
+- **Unseen General JA (36 prompts: 12 normal + 12 ptr hard + 6 route hard + 6 new template hard)**: **`0/36` (0.0% FP)**!
+- **General JA PPL (8 texts)**: **`15.4264 (+0.0000)`**, **`0/8` FP**.
+- **Unseen Paraphrase Recall**: **`100.0%`** on all 3 templates (ID and OOD).
+
+
 
 
 
