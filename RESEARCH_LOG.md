@@ -341,6 +341,60 @@ Per-seed `EXT3 (D=17..20)`: `s=42: 92.5% (e=3)`, `s=123: 86.3% (e=11)`, `s=456: 
 - **3-Workload Mixed Mean Latency (48 queries: 16 Gen + 16 Ptr + 16 Arith)**: **`305.6 ms/q`**.
 - **Notable finding**: Joint multi-mode training (`K=1` for Arith + `K=2` for Pointer) eliminated M6 Part B's interference (`OOD Arith 25.8% -> 99.2%`, `EXT 13.3% -> 89.2%`, even beating single-task `full_cot_lora`'s `97.5% / 86.7%`!), while also boosting the unseen `⇒` arrow paraphrase template on OOD from `77.9%` to **`93.8%`**.
 
+---
+
+## Milestone 10 — Real Public Dataset Benchmark (`openai/gsm8k` + Zero-Shot `juletxara/mgsm` `ja`) (COMPLETED — 2026-12-20)
+
+### Setup (`scripts/run_m10_gsm8k_mgsm.py`, `src/looped_slm/tasks/gsm8k_utils.py`)
+- **Model**: `Qwen/Qwen2.5-0.5B-Instruct` (`24L`, `hidden_size=896`, Core `[8..16)`), `seed=42`, `460` optimizer steps (`eff_bsz=16`, ~1.0 epoch over `7,378` `openai/gsm8k` train examples containing `<<expr=val>>` annotations).
+- **0-Leakage Check**: `verify_disjoint_questions` asserted `0` overlap between train and `gsm8k['test'][:250]`. Japanese `juletxara/mgsm` (`ja`, all `250` test items) is strictly **zero-shot cross-lingual** (zero Japanese math problems in training *or* router training!).
+- **Compact Equation-Only CoT**: Extracting `<<expr=val>>` into `eq1; eq2\n#### ans` compresses GSM8K target length **`3.31×`** (`121.8 -> 36.8` tokens mean) and removes English prose.
+- **Root-Cause Diagnosis (`beta`-Choking)**:
+  - The initial `turbo_eq_short_t2` (`init_beta=0.15`, `lr=1e-4`, `adapter_lr=3e-4`) stalled at `loss=0.2533` (vs `eq_short_lora` `0.1822`) and trailed by `-8.8pp` EN / `-6.0pp` JA.
+  - Inspecting the checkpoint revealed `turbo_adapter.beta` barely moved (`mean=0.1541`, **`tanh(beta)=0.1529`**, `tanh(|alpha|)=0.0102`), pinning **84.7%** of the hidden state entering Coda to the unmodified verbose base state `h_0`.
+  - Unchoking residual blending (`init_beta=0.7` for `T=2`, `init_beta=0.5` for `T=3`) with a 3-group differential LR (`lora=2e-4`, `proj=1e-3`, `alpha/beta=3e-3`) raised `tanh(beta)` to `0.5819` (`T=2`) and `0.4264` (`T=3`), cutting training loss from `0.2533 -> 0.2086` and jumping accuracy by **`+9.2pp` EN / `+6.4pp` JA**.
+
+### Verified 6-Arm Results (`runs/m10_gsm8k_mgsm_05b/results.json`)
+| Arm | Trainable Params | Train Loss | `PPL_EN` (Δ) | `PPL_JA` (Δ) | `T=1` Diff | `GSM8K-EN` (250) | EN Tok / `bsz=1` ms | `MGSM-JA` (250) | JA Tok / `bsz=1` ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base_zero_shot` | 0 | — | 11.1950 (+0.0000) | 15.4264 (+0.0000) | — | **42.8%** (107/250) | 288.7 / 8091 ms | 8.4% (21/250) | 212.4 / 6309 ms |
+| `full_cot_lora` (All-24L) | 8.80M | 0.4894 | 11.0005 (-0.1945) | 15.2499 (-0.1765) | — | 36.0% (90/250) | 83.0 / 1959 ms | 8.0% (20/250) | 143.5 / 4145 ms |
+| `eq_short_lora` (All-24L) | 8.80M | **0.1822** | 12.2204 (**+1.0254**) | 14.7012 (-0.7252) | — | 33.2% (83/250) | 39.4 / **992 ms** | 13.2% (33/250) | 34.0 / **950 ms** |
+| `turbo_eq_short_t2` (v1, `β0=0.15`) | 7.47M | 0.2533 | **11.1950 (+0.0000)** | **15.4264 (+0.0000)** | `0.000000` | 24.4% (61/250) | 41.2 / 1373 ms | 7.2% (18/250) | 38.0 / 1511 ms |
+| `turbo_eq_short_t2_beta07` (`β0=0.7`) | 7.47M | 0.2089 | **11.1950 (+0.0000)** | **15.4264 (+0.0000)** | `0.000000` | 31.6% (79/250) | 39.5 / 1274 ms | 12.8% (32/250) | 33.9 / 1027 ms |
+| **`turbo_eq_short_t3_beta05`** (`T=3, β0=0.5`) | **7.47M** | 0.2086 | **11.1950 (+0.0000)** | **15.4264 (+0.0000)** | **`0.000000`** | **33.6%** (84/250) | 39.8 / 1455 ms | **13.6%** (34/250) | 34.2 / 1362 ms |
+
+*(Latency is matched `bsz=1` wall-clock mean over the first 20 items of each test set after 3 warmups; `eq_short_lora` and `full_cot_lora` were `merge_and_unload()`'d before timing, and Turbo arms used `enable_fast_inference()` + exact per-loop `DynamicCache`.)*
+
+### Error Breakdown (`correct / truncated / no_number / arithmetic_error / setup_or_logic_error`)
+- `base_zero_shot`: EN `107 / 40 / 0 / 30 / 73` | JA `21 / 22 / 0 / 26 / 181`
+- `full_cot_lora`: EN `90 / 1 / 0 / 44 / 115` | JA `20 / 42 / 0 / 42 / 146`
+- `eq_short_lora`: EN `83 / 0 / 0 / 40 / 127` | JA `33 / 0 / 0 / 35 / 182`
+- `turbo_eq_short_t2` (v1): EN `61 / 1 / 0 / 45 / 143` | JA `18 / 10 / 0 / 42 / 180`
+- `turbo_eq_short_t2_beta07`: EN `79 / 0 / 0 / 46 / 125` | JA `32 / 0 / 0 / 40 / 178`
+- **`turbo_eq_short_t3_beta05`**: EN `84 / 1 / 0 / 52 / 113` | JA `34 / 1 / 0 / 50 / 165`
+
+Key diagnostic pattern: Increasing recurrent depth from `T=2` to `T=3` (`turbo_eq_short_t3_beta05`) cut **`setup_or_logic_error`** on both languages (`127 -> 113` EN, `182 -> 165` JA — even fewer than `full_cot_lora` `115` on EN!), while raw multi-digit **`arithmetic_error`** crept up (`40 -> 52` EN, `35 -> 50` JA). Recurrent depth helps formulate equations; exact arithmetic remains a bottleneck without external tools.
+
+### Bilingual Pass-0 Router (`attached_arm=turbo_eq_short_t3_beta05`, `58,369` params)
+Trained strictly on **`240` English GSM8K train questions** (zero Japanese math!) + `60` EN and `60` JA general/hard-negative prompts:
+- General EN normal: **`0/30` (`0.0%` FP)** | hard neg: **`0/10` (`0.0%` FP)**
+- General JA normal: **`0/30` (`0.0%` FP)** | hard neg: **`0/10` (`0.0%` FP)**
+- `GSM8K-EN` test: **`250/250` (`100.0%` recall, `mean_p=1.000`)**
+- Unseen **`MGSM-JA` test (zero-shot cross-lingual!)**: **`245/250` (`98.0%` recall, `mean_p=0.961`)**
+- Raw non-chat-templated prose check: `ppl_ja_texts` **`0/8` (`0.0%` FP)**, `ppl_en_texts` `3/10` (`30.0%` FP — format shift between raw prose and chat-templated training prompts).
+- `auto_off_probe_activated=False`, `auto_off_max_logit_diff=0.0625` (1-ULP BF16 difference on sequential `enable_fast_inference()` path; direct `T=1` check is exact `0.000000`).
+- End-to-end `generate_auto_warp()` `bsz=1` latency (`n=20`): Gen EN Auto-OFF `1095.7 ms (0/20 ON, 30.5t)`, Gen JA Auto-OFF `823.5 ms (0/20 ON, 32.0t)`, GSM8K-EN Auto-ON `1642.9 ms (20/20 ON, 44.3t)`, MGSM-JA Auto-ON `1151.9 ms (17/20 ON, 38.3t)`.
+
+### Exploratory Context (`Qwen/Qwen2.5-1.5B-Instruct`, `lr=2e-4`, aborted for runtime)
+- Unmodified `1.5B` zero-shot: `PPL_EN=8.2208`, `PPL_JA=8.0073`, **`GSM8K-EN=72.0%`** (`237.4 tok`, `9274 ms`), `MGSM-JA=32.4%` (`196.0 tok`, `5345 ms`).
+- Standard All-28L `full_cot_lora` (`lr=2e-4`, `920` steps) suffered severe catastrophic forgetting: **`PPL_EN=12.2994 (+4.0786)`**, **`PPL_JA=8.8957 (+0.8884)`**, **`GSM8K-EN=47.6% (-24.4pp)`**, `MGSM-JA=24.4% (-8.0pp)`.
+
+### Honest Trade-Offs (Synthetic vs Real Public Datasets)
+- **What worked**: With `beta` unchoked, `turbo_eq_short_t3_beta05` (`7.47M` Core-only params) **matched/beat `eq_short_lora` (`8.80M` All-24L) on both `GSM8K-EN` (`33.6%` vs `33.2%`) and zero-shot `MGSM-JA` (`13.6%` vs `13.2%`)**, beat `base_zero_shot` on `MGSM-JA` by **`+5.2pp` at `4.63×` speedup**, kept general knowledge forgetting at exact **`+0.0000` PPL** (`0.000000` diff when OFF, vs `+1.0254` for `eq_short_lora`), and achieved **`0/80` FP / `98.0%` zero-shot JA recall** with a `58K`-param English-math-only router.
+- **Where the gap remains**: On `GSM8K-EN`, unmodified `base_zero_shot` (`42.8%` at `288.7 tok / 8091 ms`) still beats *all* compressed/GSM8K-SFT arms (`33.2–36.0%`), showing that stripping verbal reasoning down to ~40-token equations trades accuracy (`-9.2pp`) for speed (`5.56×` faster). Furthermore, because `T=3` runs Core 3 times per decoded token, `turbo_eq_short_t3_beta05` is **`1.47×` slower** than `eq_short_lora` (`1455 ms` vs `992 ms`) at equal output length.
+
+
 
 
 
