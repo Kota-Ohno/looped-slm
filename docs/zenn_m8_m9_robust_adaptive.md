@@ -17,7 +17,7 @@ published: false
 
 ---
 
-これまでの記事（[第1回](https://zenn.dev/shakebenn/articles/509de5ca07b914) / [第2回](https://zenn.dev/shakebenn/articles/c92e3d9fb1beb9) / [第3回](https://zenn.dev/shakebenn/articles/bc44aeb1163679)）では、1つのタスクごとに中間層のループ回数と出力の歩幅（`K`）を固定して検証してきました。
+これまでの記事（[第1回](https://zenn.dev/shakebenn/articles/509de5ca07b914) / [第2回](https://zenn.dev/shakebenn/articles/c92e3d9fb1beb9) / [第3回](https://zenn.dev/shakebenn/articles/bc44aeb1163679) / [第4回](https://zenn.dev/shakebenn/articles/b7bc8f10122411)）では、1つのタスクごとに中間層のループ回数と出力の歩幅（`K`）を固定して検証してきました。
 
 しかし実際の問題に使う前には、次の3つの弱点を直しておく必要がありました。
 

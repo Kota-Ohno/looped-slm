@@ -9,7 +9,7 @@ published: false
 :::message
 **TL;DR（30秒でわかるこの記事のまとめ）**
 
-- [前回の「2歩おき推論＋自動切り替え＋高速化」](https://github.com/Kota-Ohno/looped-slm)が経路追跡以外のタスク（日本語の連続足し引き計算）でも効くかと、訓練の5倍の深さ（`D=1..20`）や3倍サイズの `Qwen2.5-1.5B-Instruct` にしたときの結果を調べました。
+- [前回の「2歩おき推論＋自動切り替え＋高速化」](https://zenn.dev/shakebenn/articles/b7bc8f10122411)が経路追跡以外のタスク（日本語の連続足し引き計算）でも効くかと、訓練の5倍の深さ（`D=1..20`）や3倍サイズの `Qwen2.5-1.5B-Instruct` にしたときの結果を調べました。
 - 連続計算では「最初は3。次に2を足す…」のような番号なしの文だと、フル CoT ですら学習時の長さ（`D=5`）で止まって `OOD 15.0%` に落ちました。現在地がわかる形式に変えると CoT は `97.5%` に回復し、内部ループ側は「2歩まとめると加減算が重いが、1歩おき（`K=1, T=2`）なら知識劣化 `+0.0000` のまま `OOD 88.3% / EXT 82.5%`・CoT比 `3.08倍速`」でした。
 - 1つのモデルで一般日本語・経路追跡・連続計算を同時学習すると、一般質問の誤作動 `0/40` のまま、経路追跡が `OOD 98.33%`（単体時 `95.83%`）に上がりました。
 - `0.5B` の3シード検証では最良シードが `D=17..20` で `93.8%` でしたが、3シード平均は `61.3 ± 23.3%` でした。主な失敗原因は途中で早く終了してしまうこと（`early_eos`）でした。
@@ -18,7 +18,7 @@ published: false
 
 ## はじめに
 
-これまでの連載では日本語の経路追跡タスクで `Qwen2.5-0.5B-Instruct` の内部ループと途中省略を検証してきました（[第1回](https://zenn.dev/shakebenn/articles/509de5ca07b914) / [第2回](https://zenn.dev/shakebenn/articles/c92e3d9fb1beb9) / [第3回](https://zenn.dev/shakebenn/articles/bc44aeb1163679) / 第4回は準備中）。
+これまでの連載では日本語の経路追跡タスクで `Qwen2.5-0.5B-Instruct` の内部ループと途中省略を検証してきました（[第1回](https://zenn.dev/shakebenn/articles/509de5ca07b914) / [第2回](https://zenn.dev/shakebenn/articles/c92e3d9fb1beb9) / [第3回](https://zenn.dev/shakebenn/articles/bc44aeb1163679) / [第4回](https://zenn.dev/shakebenn/articles/b7bc8f10122411)）。
 
 今回は最終回として、まだ確かめていなかった3つの疑問をまとめて実験しました。
 
@@ -139,7 +139,7 @@ flowchart TD
 | [第1回](https://zenn.dev/shakebenn/articles/509de5ca07b914) | 0.86M モデルでの基礎実証 | 途中状態の教師あり学習と各周の正規化で、未知の深さの正答率が `35.6% → 93.4%` |
 | [第2回](https://zenn.dev/shakebenn/articles/c92e3d9fb1beb9) | 既存 SLM への切り替え追加 | 1周目を完全バイパスし、知識劣化ゼロのまま `OOD 34.0% → 56.3%`（CoT比 4.5〜6.8倍速） |
 | [第3回](https://zenn.dev/shakebenn/articles/bc44aeb1163679) | オン・オフと停止の自動化 | 5.8万パラメータのゲートで誤作動 `0/24`、混合平均 `78.3 ms` |
-| 第4回 | 途中を省く推論＋高速化（M4+M5） | 2歩おき推論でトークン 4.3分の1、誤作動 `0/30`、中間8層マージで CoT比 `3.57倍速` |
+| [第4回](https://zenn.dev/shakebenn/articles/b7bc8f10122411) | 途中を省く推論＋高速化（M4+M5） | 2歩おき推論でトークン 4.3分の1、誤作動 `0/30`、中間8層マージで CoT比 `3.57倍速` |
 | 第5回 | 連続計算・`D=1..20`・`1.5B`（M6+M7） | 1歩おき計算で `OOD 88.3% / 3.08倍速`、`1.5B` で `K=3` が収束し `D=17..20` `85.0%`・`5.05分の1` |
 
 実装・ユニットテスト（13/13 PASS）・全実験ログはすべて [Kota-Ohno/looped-slm](https://github.com/Kota-Ohno/looped-slm) に公開しています。
