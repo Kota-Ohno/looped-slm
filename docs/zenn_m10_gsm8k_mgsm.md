@@ -17,7 +17,7 @@ published: false
 
 ---
 
-第1回〜第7回（[第1回](https://zenn.dev/shakebenn/articles/509de5ca07b914) / [第2回](https://zenn.dev/shakebenn/articles/c92e3d9fb1beb9) / [第3回](https://zenn.dev/shakebenn/articles/bc44aeb1163679) / [第4回](https://zenn.dev/shakebenn/articles/b7bc8f10122411)）では、合成タスク（経路探索や状態付き連続計算）で中間層ループ推論の効果を確かめてきました。
+第1回〜第7回（[第1回](https://zenn.dev/shakebenn/articles/509de5ca07b914) / [第2回](https://zenn.dev/shakebenn/articles/c92e3d9fb1beb9) / [第3回](https://zenn.dev/shakebenn/articles/bc44aeb1163679) / [第4回](https://zenn.dev/shakebenn/articles/b7bc8f10122411) / [第5回](https://zenn.dev/shakebenn/articles/abd48511ec9823)）では、合成タスク（経路探索や状態付き連続計算）で中間層ループ推論の効果を確かめてきました。
 
 ただ研究として最後に必ず答えるべき問いがあります。
 
